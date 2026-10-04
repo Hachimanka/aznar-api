@@ -1,0 +1,2 @@
+ALTER TABLE "overtime" ADD COLUMN "request_id" uuid;--> statement-breakpoint
+ALTER TABLE "overtime" ADD CONSTRAINT "overtime_request_id_employee_requests_id_fk" FOREIGN KEY ("request_id") REFERENCES "public"."employee_requests"("id") ON DELETE set null ON UPDATE no action;

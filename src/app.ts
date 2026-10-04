@@ -3,8 +3,10 @@ import cors from 'cors'
 import helmet from 'helmet'
 import { config } from './config.js'
 import { authRouter } from './routes/auth.js'
+import { passwordLinksRouter } from './routes/passwordLinks.js'
 import { azoneRouter } from './routes/azone.js'
 import { apayRouter } from './routes/apay.js'
+import { passwordResetsRouter } from './routes/passwordResets.js'
 import { errorHandler, notFoundHandler } from './middleware/errors.js'
 
 export function createApp() {
@@ -27,8 +29,10 @@ export function createApp() {
   app.get('/health', (_req, res) => {
     res.json({ ok: true, service: 'aznar-api' })
   })
+  app.use('/auth/apay', passwordLinksRouter) // APAY email reset links; everything else under /auth falls through
   app.use('/auth', authRouter)
   app.use('/azone', azoneRouter)
+  app.use('/apay/password-resets', passwordResetsRouter) // before /apay so its own guard applies
   app.use('/apay', apayRouter)
 
   app.use(notFoundHandler)

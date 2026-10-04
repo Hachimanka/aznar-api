@@ -85,10 +85,28 @@ export const users = pgTable('users', {
   /** Staff can also be employees — this links them to their own AZONE record */
   employeeId: uuid('employee_id').references(() => employees.id, { onDelete: 'set null' }),
   active: boolean('active').notNull().default(true),
+  /** Set when the password was issued by HR (new account or reset): AZONE makes the person choose their own before anything else */
+  mustChangePassword: boolean('must_change_password').notNull().default(false),
   lastLoginAt: instant('last_login_at'),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 }).enableRLS()
+
+/** One-time "forgot password" links. Only a SHA-256 hash of the token is stored, so a leaked table can't reset anyone. */
+export const passwordResetTokens = pgTable(
+  'password_reset_tokens',
+  {
+    id: id(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    tokenHash: text('token_hash').notNull().unique(),
+    expiresAt: instant('expires_at').notNull(),
+    usedAt: instant('used_at'),
+    createdAt: createdAt(),
+  },
+  (t) => [index('password_reset_tokens_user_idx').on(t.userId)],
+).enableRLS()
 
 /* ------------------------------- Time & leave ------------------------------- */
 
@@ -102,7 +120,7 @@ export const attendance = pgTable(
     breakOut: instant('break_out'),
     breakIn: instant('break_in'),
     timeOut: instant('time_out'),
-    source: text('source', { enum: ['azone', 'biometric', 'manual'] })
+    source: text('source', { enum: ['azone', 'biometric', 'manual', 'upload'] })
       .notNull()
       .default('azone'),
     createdAt: createdAt(),
@@ -134,7 +152,21 @@ export const employeeRequests = pgTable(
   {
     id: id(),
     employeeId: employeeRef(),
-    kind: text('kind', { enum: ['coe', 'schedule_change', 'overtime', 'reimbursement', 'other'] }).notNull(),
+    // Plain text column (no DB constraint): 'reimbursement' stays listed only so older rows still type-check;
+    // new requests are limited to requestKinds in routes/azone.ts
+    kind: text('kind', {
+      enum: [
+        'coe',
+        'schedule_change',
+        'overtime',
+        'maternity_leave',
+        'paternity_leave',
+        'solo_parent_leave',
+        'study_leave',
+        'other',
+        'reimbursement',
+      ],
+    }).notNull(),
     title: text('title').notNull(),
     details: text('details').notNull(),
     status: text('status', { enum: approvalStatus }).notNull().default('pending'),
@@ -157,6 +189,8 @@ export const overtime = pgTable(
     reason: text('reason').notNull().default(''),
     status: text('status', { enum: approvalStatus }).notNull().default('pending'),
     decidedBy: text('decided_by'),
+    /** Set when HR turned an AZONE "Overtime Request" into payable hours (APAY Requests inbox) */
+    requestId: uuid('request_id').references(() => employeeRequests.id, { onDelete: 'set null' }),
     createdAt: createdAt(),
   },
   (t) => [index('overtime_employee_date_idx').on(t.employeeId, t.date)],
@@ -344,3 +378,26 @@ export const employeeAvatars = pgTable('employee_avatars', {
   dataUrl: text('data_url').notNull(),
   updatedAt: updatedAt(),
 }).enableRLS()
+
+/* --------------------------- Password reset requests --------------------------- */
+
+/**
+ * "Forgot password?" from AZONE. There is no email service, so HR handles these in APAY by
+ * issuing a temporary password and giving it to the employee in person.
+ */
+export const passwordResetRequests = pgTable(
+  'password_reset_requests',
+  {
+    id: id(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    status: text('status', { enum: ['pending', 'resolved', 'dismissed'] })
+      .notNull()
+      .default('pending'),
+    createdAt: createdAt(),
+    resolvedAt: instant('resolved_at'),
+    resolvedById: uuid('resolved_by_id').references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [index('password_reset_status_idx').on(t.status, t.createdAt)],
+).enableRLS()

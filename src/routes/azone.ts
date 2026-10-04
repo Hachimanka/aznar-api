@@ -1,9 +1,11 @@
 import { Router } from 'express'
+import bcrypt from 'bcryptjs'
 import { and, desc, eq, gte, inArray, lt, lte, ne, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
 import {
   announcements,
+  auditLog,
   attendance,
   employeeAvatars,
   employeeRequests,
@@ -12,10 +14,11 @@ import {
   notifications,
   payrollLines,
   payrollPeriods,
+  users,
 } from '../db/schema.js'
-import { badRequest, conflict, handler, isoDay, notFound, parse, uuid } from '../lib/http.js'
+import { badRequest, conflict, forbidden, handler, isoDay, notFound, parse, uuid } from '../lib/http.js'
 import { eachDay, isWeekend, lastDayOfMonth, manilaDate } from '../lib/dates.js'
-import { employeeIdOf, requireAuth } from '../middleware/auth.js'
+import { auth, employeeIdOf, requireAuth, signToken } from '../middleware/auth.js'
 import { employeeDays } from '../services/attendance.js'
 import { getAvatar, getHolidays, getSetting, type CompanyInfo } from '../services/core.js'
 import { azoneAnnouncement, azoneDay, azoneEmployee, azoneLeave, azoneNotification, azonePayslip, azoneRequest } from '../services/serializers.js'
@@ -23,6 +26,53 @@ import { azoneAnnouncement, azoneDay, azoneEmployee, azoneLeave, azoneNotificati
 /** Employee self-service. Every route acts only on the signed-in employee's own data. */
 export const azoneRouter = Router()
 azoneRouter.use(requireAuth('azone'))
+
+/** POST here is the only thing a session signed in with an HR-issued password may do. */
+const CHANGE_PASSWORD_PATH = '/me/password'
+
+// Server-side gate for the forced change: the app can't be used (even by calling the API directly) until it's done
+azoneRouter.use((req, _res, next) =>
+  req.auth?.mustChangePassword && !(req.method === 'POST' && req.path === CHANGE_PASSWORD_PATH)
+    ? next(forbidden('Please choose a new password first.'))
+    : next(),
+)
+
+/** Same rules the AZONE form shows: at least 8 characters with a letter and a number. */
+export const newPasswordSchema = z
+  .string()
+  .min(8, 'Use at least 8 characters')
+  .max(200)
+  .regex(/[A-Za-z]/, 'Include at least one letter')
+  .regex(/\d/, 'Include at least one number')
+
+azoneRouter.post(
+  CHANGE_PASSWORD_PATH,
+  handler(async (req) => {
+    const { currentPassword, newPassword } = parse(
+      z.object({ currentPassword: z.string().min(1).max(200), newPassword: newPasswordSchema }),
+      req.body,
+    )
+    const ctx = auth(req)
+    const [user] = await db().select().from(users).where(eq(users.id, ctx.userId))
+    if (!user || !user.active) throw notFound('Account')
+    if (!(await bcrypt.compare(currentPassword, user.passwordHash))) throw badRequest('Your current password is incorrect')
+    if (await bcrypt.compare(newPassword, user.passwordHash)) throw badRequest('Choose a password different from your current one')
+
+    await db()
+      .update(users)
+      .set({ passwordHash: await bcrypt.hash(newPassword, 10), mustChangePassword: false })
+      .where(eq(users.id, user.id))
+    await db().insert(auditLog).values({ actor: user.name, actorId: user.id, action: 'Changed their AZONE password', target: user.email })
+
+    // Fresh token without the "must change" mark, so the rest of the app opens up immediately
+    const employee = await me(employeeIdOf(req))
+    return {
+      token: signToken({ userId: user.id, name: user.name, role: user.role, employeeId: employee.id, app: 'azone' }),
+      employee: azoneEmployee(employee, await getAvatar(employee.id)),
+      mustChangePassword: false,
+    }
+  }),
+)
 
 async function me(employeeId: string) {
   const [e] = await db().select().from(employees).where(eq(employees.id, employeeId))
@@ -301,13 +351,18 @@ azoneRouter.post(
 
 /* --------------------------------- Requests --------------------------------- */
 
+/** Request types employees can file. Reimbursement was retired; old ones still show in the list. */
 const requestTitles = {
   coe: 'Certificate of Employment',
   schedule_change: 'Schedule Change',
   overtime: 'Overtime Request',
-  reimbursement: 'Reimbursement',
-  other: 'General Request',
+  maternity_leave: 'Maternity Leave',
+  paternity_leave: 'Paternity Leave',
+  solo_parent_leave: 'Solo Parent Leave',
+  study_leave: 'Study Leave',
+  other: 'Other Request',
 } as const
+const requestKinds = Object.keys(requestTitles) as [keyof typeof requestTitles, ...(keyof typeof requestTitles)[]]
 
 azoneRouter.get(
   '/requests',
@@ -325,10 +380,7 @@ azoneRouter.get(
 azoneRouter.post(
   '/requests',
   handler(async (req, res) => {
-    const input = parse(
-      z.object({ kind: z.enum(['coe', 'schedule_change', 'overtime', 'reimbursement', 'other']), details: z.string().trim().min(5).max(1000) }),
-      req.body,
-    )
+    const input = parse(z.object({ kind: z.enum(requestKinds), details: z.string().trim().min(5).max(1000) }), req.body)
     const [r] = await db()
       .insert(employeeRequests)
       .values({ employeeId: employeeIdOf(req), kind: input.kind, title: requestTitles[input.kind], details: input.details })

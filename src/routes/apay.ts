@@ -1,15 +1,18 @@
+import bcrypt from 'bcryptjs'
 import { Router, type Request } from 'express'
-import { and, asc, desc, eq, inArray, lte, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, inArray, lte, ne, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db, type Exec } from '../db/index.js'
-import { adjustments, announcements, attendanceOverrides, auditLog, employees, leaves, overtime, payrollLines, payrollPeriods } from '../db/schema.js'
-import { badRequest, forbidden, handler, isoDay, notFound, parse, pesoString, uuid } from '../lib/http.js'
+import { adjustments, announcements, attendance, attendanceOverrides, auditLog, employeeAvatars, employeeRequests, employees, leaves, overtime, payrollLines, payrollPeriods, users } from '../db/schema.js'
+import { badRequest, conflict, forbidden, handler, isUuid, isoDay, notFound, parse, pesoString, uuid } from '../lib/http.js'
 import { staffRoles, type StaffRole } from '../lib/permissions.js'
 import { auth, requireAny, requireAuth, requirePermission } from '../middleware/auth.js'
-import { cutoffAttendance } from '../services/attendance.js'
-import { audit, getPayrollSettings, notify, saveSetting } from '../services/core.js'
+import { cutoffAttendance, dailyAttendance, punchInstants } from '../services/attendance.js'
+import { manilaDate } from '../lib/dates.js'
+import { audit, getAvatar, getPayrollSettings, notify, saveSetting } from '../services/core.js'
 import { computePeriod, ensureCurrentPeriod, reopenForAttendance, transitionPeriod } from '../services/payroll.js'
-import { apayAdjustment, apayAnnouncement, apayAudit, apayEmployee, apayLeave, apayLine, apayOvertime, apayPeriod } from '../services/serializers.js'
+import { temporaryPassword } from './passwordResets.js'
+import { apayAdjustment, apayAnnouncement, apayAudit, apayEmployee, apayEmployeeProfile, apayLeave, apayLine, apayOvertime, apayPeriod, apayRequest } from '../services/serializers.js'
 
 /** HR / payroll operations. Staff accounts only; each write checks a permission. */
 export const apayRouter = Router()
@@ -60,11 +63,23 @@ function employeeValues(input: z.infer<typeof employeeSchema>) {
   return Object.fromEntries(Object.entries(values).filter(([, v]) => v !== undefined)) as typeof rest & { email: string }
 }
 
+/**
+ * The list carries only each AZONE photo's version (when it last changed), not the image itself — photos are
+ * 15–40 KB each, so the UI fetches them one by one for the rows on screen and caches them per version.
+ */
 apayRouter.get(
   '/employees',
-  handler(async () => (await db().select().from(employees).orderBy(asc(employees.lastName))).map(apayEmployee)),
+  handler(async () => {
+    const rows = await db()
+      .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
+      .from(employees)
+      .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
+      .orderBy(asc(employees.lastName))
+    return rows.map(({ e, avatarAt }) => ({ ...apayEmployee(e), avatarVersion: avatarAt ? avatarAt.toISOString() : null }))
+  }),
 )
 
+/** One employee with their AZONE profile (contact details they keep up to date, and their photo). */
 apayRouter.get(
   '/employees/:id',
   handler(async (req) => {
@@ -73,19 +88,50 @@ apayRouter.get(
       .from(employees)
       .where(eq(employees.id, uuid(req.params.id, 'Employee')))
     if (!e) throw notFound('Employee')
-    return apayEmployee(e)
+    return apayEmployeeProfile(e, await getAvatar(e.id))
   }),
 )
 
+/** An employee's AZONE profile photo (a data URL), or null when they haven't set one. */
+apayRouter.get(
+  '/employees/:id/avatar',
+  handler(async (req) => ({ dataUrl: await getAvatar(uuid(req.params.id, 'Employee')) })),
+)
+
+/**
+ * Adding an employee also creates their AZONE login (work email + a temporary password). Both are written
+ * together, so there's never an employee without an account or the other way round. The temporary password
+ * is returned once for HR to hand over; only its hash is stored.
+ */
 apayRouter.post(
   '/employees',
   requirePermission('employees.manage'),
   handler(async (req, res) => {
     const input = parse(employeeSchema, req.body)
-    const [e] = await db().insert(employees).values(employeeValues(input)).returning()
-    await audit(req, 'Added employee', `${e.firstName} ${e.lastName}`)
+    const values = employeeValues(input)
+    const temp = temporaryPassword()
+    const passwordHash = await bcrypt.hash(temp, 10)
+    const e = await db().transaction(async (tx) => {
+      const [dupNo] = await tx.select({ id: employees.id }).from(employees).where(eq(employees.employeeNo, values.employeeNo))
+      if (dupNo) throw conflict(`Employee No. ${values.employeeNo} is already used`)
+      const [dupEmail] = await tx.select({ id: users.id }).from(users).where(eq(users.email, values.email))
+      if (dupEmail) throw conflict(`An account with ${values.email} already exists — use a different work email`)
+      const [created] = await tx.insert(employees).values(values).returning()
+      await tx.insert(users).values({
+        email: values.email,
+        passwordHash,
+        name: `${created.firstName} ${created.lastName}`,
+        title: created.position,
+        role: 'employee',
+        employeeId: created.id,
+        // HR hands over a temporary password; AZONE makes them choose their own on first sign-in
+        mustChangePassword: true,
+      })
+      await audit(req, 'Added employee and AZONE account', `${created.firstName} ${created.lastName}`, tx)
+      return created
+    })
     res.status(201)
-    return apayEmployee(e)
+    return { employee: apayEmployee(e), account: { email: values.email, temporaryPassword: temp } }
   }),
 )
 
@@ -154,6 +200,7 @@ async function attendanceRows(p: typeof payrollPeriods.$inferSelect, q: Exec = d
       overtimeHours: s.overtimeHours,
       paidLeaveDays: s.paidLeaveDays,
       unpaidLeaveDays: s.unpaidLeaveDays,
+      upcomingDays: s.upcomingDays,
       source: s.source,
     }
   })
@@ -380,6 +427,183 @@ apayRouter.post(
     })
     await audit(req, status === 'approved' ? 'Approved overtime' : 'Rejected overtime', emp ? `${emp.firstName} ${emp.lastName}` : '')
     return apayOvertime(o, emp)
+  }),
+)
+
+/* ------------------------------- AZONE requests ------------------------------- */
+
+/** Everything employees file under AZONE → Requests (COE, schedule change, overtime, special leaves, others). */
+apayRouter.get(
+  '/requests',
+  handler(async () => {
+    const list = await db().select().from(employeeRequests).orderBy(desc(employeeRequests.createdAt)).limit(300)
+    const emps = await employeeIndex(list.map((r) => r.employeeId))
+    const linked = list.length
+      ? await db()
+          .select()
+          .from(overtime)
+          .where(
+            inArray(
+              overtime.requestId,
+              list.map((r) => r.id),
+            ),
+          )
+      : []
+    return list.map((r) =>
+      apayRequest(
+        r,
+        emps.get(r.employeeId),
+        linked.find((o) => o.requestId === r.id),
+      ),
+    )
+  }),
+)
+
+const requestDecisionSchema = z.object({
+  status: z.enum(['approved', 'rejected']),
+  /** Required to approve an overtime request: what to pay */
+  overtime: z
+    .object({
+      date: isoDay,
+      hours: z.number().min(0.5).max(16).multipleOf(0.5, 'Use whole or half hours'),
+      kind: z.enum(['regular', 'restDay', 'specialHoliday', 'regularHoliday']),
+    })
+    .optional(),
+})
+
+/**
+ * Approve or reject an AZONE request. Approving an overtime request also records the hours HR confirms as
+ * approved overtime, so they're paid in that day's cut-off (a cut-off past computed is locked; a computed one goes back to draft).
+ */
+apayRouter.post(
+  '/requests/:id/decision',
+  requirePermission('overtime.decide'),
+  handler(async (req) => {
+    const { status, overtime: ot } = parse(requestDecisionSchema, req.body)
+    const id = uuid(req.params.id, 'Request')
+    const a = auth(req)
+    const { r, created } = await db().transaction(async (tx) => {
+      const [r] = await tx
+        .select()
+        .from(employeeRequests)
+        .where(and(eq(employeeRequests.id, id), eq(employeeRequests.status, 'pending')))
+        .for('update')
+      if (!r) throw notFound('Pending request')
+
+      let created: typeof overtime.$inferSelect | undefined
+      if (status === 'approved' && r.kind === 'overtime') {
+        if (!ot) throw badRequest('Enter the overtime date, hours and type to approve it')
+        if (ot.date > manilaDate()) throw badRequest('Overtime can’t be approved for a future date')
+        const [period] = await tx
+          .select()
+          .from(payrollPeriods)
+          .where(and(lte(payrollPeriods.startDate, ot.date), gte(payrollPeriods.endDate, ot.date)))
+        if (period) await reopenForAttendance(period.id, tx)
+        ;[created] = await tx
+          .insert(overtime)
+          .values({ employeeId: r.employeeId, date: ot.date, hours: ot.hours, kind: ot.kind, reason: r.details, status: 'approved', decidedBy: a.name, requestId: r.id })
+          .returning()
+      }
+      const [updated] = await tx.update(employeeRequests).set({ status, decidedBy: a.name }).where(eq(employeeRequests.id, r.id)).returning()
+      // Same connection as the transaction (a second pooled query here could wait on this one)
+      const [emp] = await tx.select({ firstName: employees.firstName, lastName: employees.lastName }).from(employees).where(eq(employees.id, r.employeeId))
+      await audit(req, `${status === 'approved' ? 'Approved' : 'Rejected'} ${r.title.toLowerCase()}`, emp ? `${emp.firstName} ${emp.lastName}` : '', tx)
+      return { r: updated, created }
+    })
+    await notify([r.employeeId], {
+      kind: 'request',
+      title: `${r.title} ${status}`,
+      body: created
+        ? `${created.hours} overtime hour${created.hours === 1 ? '' : 's'} on ${created.date} will be paid in that cut-off.`
+        : `Your ${r.title.toLowerCase()} was ${status} by ${a.name}.`,
+      link: '/app/requests',
+    })
+    return apayRequest(r, (await employeeIndex([r.employeeId])).get(r.employeeId), created)
+  }),
+)
+
+/* ------------------------------ Daily time records ------------------------------ */
+
+apayRouter.get(
+  '/attendance/daily',
+  handler(async (req) => {
+    const { date } = parse(z.object({ date: isoDay }), req.query)
+    return dailyAttendance(date)
+  }),
+)
+
+const clock = z
+  .string()
+  .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:mm (24-hour)')
+  .nullable()
+const timeRecordsSchema = z.object({
+  source: z.enum(['manual', 'upload']),
+  rows: z
+    .array(z.object({ employeeId: z.string(), date: isoDay, timeIn: clock, breakOut: clock, breakIn: clock, timeOut: clock }))
+    .min(1)
+    .max(5000),
+})
+
+/**
+ * HR types or uploads daily time in/out for any employees and days. All-blank times clear that day's record.
+ * Days in a payroll under review/approved/released are locked; a computed payroll goes back to draft.
+ */
+apayRouter.put(
+  '/attendance/daily',
+  requirePermission('attendance.manage'),
+  handler(async (req) => {
+    const { source, rows } = parse(timeRecordsSchema, req.body)
+    const today = manilaDate()
+    const problems: string[] = []
+    const seen = new Set<string>()
+    const prepared = rows.map((r) => {
+      const key = `${r.employeeId}|${r.date}`
+      if (seen.has(key)) problems.push(`${r.date}: the same employee appears more than once`)
+      seen.add(key)
+      if (r.date > today) problems.push(`${r.date}: time records can’t be entered for future days`)
+      const t = punchInstants(r.date, r)
+      if (!t.ok) problems.push(`${r.date}: ${t.error}`)
+      return { ...r, instants: t.ok ? t.value : null }
+    })
+
+    return db().transaction(async (tx) => {
+      const ids = [...new Set(rows.map((r) => r.employeeId))]
+      const active = new Map(
+        (await tx.select().from(employees).where(and(inArray(employees.id, ids.filter(isUuid)), ne(employees.status, 'resigned')))).map((e) => [e.id, e]),
+      )
+      for (const r of rows) if (!active.has(r.employeeId)) problems.push(`Unknown or inactive employee (${r.employeeId})`)
+      if (problems.length) throw badRequest([...new Set(problems)].slice(0, 5).join('; ') + (problems.length > 5 ? ` (+${problems.length - 5} more)` : ''))
+
+      // Lock every affected cut-off first (draft/computed only)
+      const dates = [...new Set(rows.map((r) => r.date))].sort()
+      const periods = await tx
+        .select()
+        .from(payrollPeriods)
+        .where(and(lte(payrollPeriods.startDate, dates[dates.length - 1]), gte(payrollPeriods.endDate, dates[0])))
+      for (const p of periods) if (dates.some((d) => p.startDate <= d && d <= p.endDate)) await reopenForAttendance(p.id, tx)
+
+      let saved = 0
+      let cleared = 0
+      for (const r of prepared) {
+        const t = r.instants!
+        if (!t.timeIn) {
+          const gone = await tx
+            .delete(attendance)
+            .where(and(eq(attendance.employeeId, r.employeeId), eq(attendance.date, r.date)))
+            .returning({ id: attendance.id })
+          cleared += gone.length
+          continue
+        }
+        await tx
+          .insert(attendance)
+          .values({ employeeId: r.employeeId, date: r.date, ...t, source })
+          .onConflictDoUpdate({ target: [attendance.employeeId, attendance.date], set: { ...t, source, updatedAt: new Date() } })
+        saved++
+      }
+      const span = dates.length > 1 ? `${dates[0]} – ${dates[dates.length - 1]}` : dates[0]
+      await audit(req, source === 'upload' ? 'Uploaded time records' : 'Edited time records', `${span} · ${saved} saved${cleared ? `, ${cleared} cleared` : ''}`, tx)
+      return { saved, cleared, dates }
+    })
   }),
 )
 

@@ -12,6 +12,8 @@ export type AuthContext = {
   role: Role
   employeeId?: string
   app: App
+  /** AZONE only: signed in with an HR-issued password that must be replaced before anything else */
+  mustChangePassword?: boolean
 }
 
 declare module 'express-serve-static-core' {
@@ -21,12 +23,16 @@ declare module 'express-serve-static-core' {
 }
 
 export function signToken(ctx: AuthContext) {
-  return jwt.sign({ name: ctx.name, role: ctx.role, employeeId: ctx.employeeId, app: ctx.app }, config.JWT_SECRET, {
-    subject: ctx.userId,
-    expiresIn: config.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
-    issuer: 'aznar-api',
-    audience: ctx.app,
-  })
+  return jwt.sign(
+    { name: ctx.name, role: ctx.role, employeeId: ctx.employeeId, app: ctx.app, ...(ctx.mustChangePassword ? { pwc: true } : {}) },
+    config.JWT_SECRET,
+    {
+      subject: ctx.userId,
+      expiresIn: config.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+      issuer: 'aznar-api',
+      audience: ctx.app,
+    },
+  )
 }
 
 /** Require a valid token issued for this app. A token for AZONE never works on APAY routes and vice versa. */
@@ -37,7 +43,7 @@ export function requireAuth(app: App) {
     if (!token) return next(new HttpError(401, 'Sign in required'))
     try {
       const p = jwt.verify(token, config.JWT_SECRET, { issuer: 'aznar-api', audience: app }) as jwt.JwtPayload
-      req.auth = { userId: p.sub!, name: p.name, role: p.role, employeeId: p.employeeId, app }
+      req.auth = { userId: p.sub!, name: p.name, role: p.role, employeeId: p.employeeId, app, mustChangePassword: p.pwc === true }
       next()
     } catch {
       next(new HttpError(401, 'Your session has expired. Please sign in again.'))

@@ -25,6 +25,8 @@ export function parse<T extends z.ZodType>(schema: T, data: unknown): z.infer<T>
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Validate a route id param as a UUID; anything else is simply "not found". */
+export const isUuid = (value: string) => UUID.test(value)
+
 export function uuid(value: unknown, what = 'Resource') {
   if (typeof value !== 'string' || !UUID.test(value)) throw notFound(what)
   return value

@@ -87,3 +87,23 @@ describe('notification retention', () => {
     expect(left).toHaveLength(0)
   })
 })
+
+describe('requests', () => {
+  const post = (body: object) => request(app).post('/azone/requests').set('Authorization', `Bearer ${token}`).send(body)
+
+  it.each([
+    ['maternity_leave', 'Maternity Leave'],
+    ['paternity_leave', 'Paternity Leave'],
+    ['solo_parent_leave', 'Solo Parent Leave'],
+    ['study_leave', 'Study Leave'],
+    ['other', 'Other Request'],
+  ])('accepts %s', async (kind, title) => {
+    const res = await post({ kind, details: 'October 6 to 10, board exam review' })
+    expect(res.status, JSON.stringify(res.body)).toBe(201)
+    expect(res.body).toMatchObject({ kind, title, status: 'pending' })
+  })
+
+  it('no longer accepts reimbursement', async () => {
+    expect((await post({ kind: 'reimbursement', details: 'Taxi fare for client visit' })).status).toBe(400)
+  })
+})

@@ -4,7 +4,7 @@ import { rateLimit } from 'express-rate-limit'
 import { and, eq } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
-import { employees, users } from '../db/schema.js'
+import { auditLog, employees, passwordResetRequests, users } from '../db/schema.js'
 import { HttpError, forbidden, handler, parse } from '../lib/http.js'
 import { roleLabels, staffRoles, type StaffRole } from '../lib/permissions.js'
 import { signToken } from '../middleware/auth.js'
@@ -61,8 +61,57 @@ authRouter.post(
     if (!employee || employee.status === 'resigned') throw forbidden('Your account is not linked to an active employee record')
     await touch()
     return {
-      token: signToken({ userId: user.id, name: user.name, role: user.role, employeeId: employee.id, app }),
+      token: signToken({
+        userId: user.id,
+        name: user.name,
+        role: user.role,
+        employeeId: employee.id,
+        app,
+        mustChangePassword: user.mustChangePassword,
+      }),
       employee: azoneEmployee(employee, await getAvatar(employee.id)),
+      // AZONE shows the "choose a new password" screen instead of the app until this is cleared
+      mustChangePassword: user.mustChangePassword,
     }
+  }),
+)
+
+/* ------------------------------ Forgot password ------------------------------ */
+
+const forgotLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { message: 'Too many reset requests. Please wait a few minutes and try again.' },
+  skip: () => process.env.NODE_ENV === 'test',
+})
+
+/**
+ * AZONE "Forgot password?": queues a request for HR, who issue a temporary password in APAY.
+ * Always answers 204 the same way, so it never reveals whether an account exists for the email.
+ */
+authRouter.post(
+  '/forgot-password',
+  forgotLimiter,
+  handler(async (req, res) => {
+    const { email } = parse(z.object({ email: z.email().max(254) }), req.body)
+    const [user] = await db()
+      .select()
+      .from(users)
+      .where(and(eq(users.email, email.toLowerCase()), eq(users.active, true)))
+
+    // Only employee-linked accounts use AZONE; one open request per person is enough for HR
+    if (user?.employeeId) {
+      const [open] = await db()
+        .select({ id: passwordResetRequests.id })
+        .from(passwordResetRequests)
+        .where(and(eq(passwordResetRequests.userId, user.id), eq(passwordResetRequests.status, 'pending')))
+      if (!open) {
+        await db().insert(passwordResetRequests).values({ userId: user.id })
+        await db().insert(auditLog).values({ actor: user.name, actorId: user.id, action: 'Requested a password reset', target: user.email })
+      }
+    }
+    res.status(204).end()
   }),
 )

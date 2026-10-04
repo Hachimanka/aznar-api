@@ -225,6 +225,8 @@ export const apayOvertime = (o: Row<typeof schema.overtime>, emp: Named) => ({
   kind: o.kind,
   reason: o.reason,
   status: o.status,
+  // Set when it came from an AZONE overtime request (that request is what the Requests inbox shows)
+  requestId: o.requestId ?? undefined,
 })
 
 export const apayLeave = (l: Row<typeof schema.leaves>, emp: Named) => ({
@@ -257,4 +259,38 @@ export const apayAudit = (a: Row<typeof schema.auditLog>) => ({
   actor: a.actor,
   action: a.action,
   target: a.target,
+})
+
+/** APAY's single-employee view: payroll fields plus what the employee keeps up to date in their AZONE profile. */
+export function apayEmployeeProfile(e: Employee, avatarUrl: string | null) {
+  return {
+    ...apayEmployee(e),
+    phone: e.phone,
+    address: e.address,
+    birthday: e.birthday ?? '',
+    manager: e.manager,
+    workSchedule: e.workSchedule,
+    emergencyContact: { name: e.emergencyName, relation: e.emergencyRelation, phone: e.emergencyPhone },
+    avatarUrl,
+  }
+}
+
+/** An AZONE request (COE, schedule change, overtime, special leaves…) as HR sees it in APAY's Requests inbox. */
+export const apayRequest = (
+  r: Row<typeof schema.employeeRequests>,
+  emp: Named,
+  /** For approved overtime requests: the payable overtime HR recorded */
+  ot?: Pick<Row<typeof schema.overtime>, 'date' | 'hours' | 'kind'>,
+) => ({
+  id: r.id,
+  employeeId: r.employeeId,
+  employeeName: emp ? fullName(emp) : 'Unknown',
+  department: emp?.department ?? '',
+  kind: r.kind,
+  title: r.title,
+  details: r.details,
+  status: r.status,
+  decidedBy: r.decidedBy ?? undefined,
+  filedAt: r.createdAt.toISOString(),
+  overtime: ot ? { date: ot.date, hours: ot.hours, kind: ot.kind } : undefined,
 })
