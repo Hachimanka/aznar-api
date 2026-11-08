@@ -6,6 +6,8 @@ import { authRouter } from './routes/auth.js'
 import { passwordLinksRouter } from './routes/passwordLinks.js'
 import { azoneRouter } from './routes/azone.js'
 import { apayRouter } from './routes/apay.js'
+import { cronRouter } from './routes/cron.js'
+import { integrationsRouter } from './routes/integrations.js'
 import { passwordResetsRouter } from './routes/passwordResets.js'
 import { errorHandler, notFoundHandler } from './middleware/errors.js'
 
@@ -20,15 +22,19 @@ export function createApp() {
       origin: (origin, cb) => cb(null, !origin || config.corsOrigins.includes(origin)),
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
-      allowedHeaders: ['Content-Type', 'Authorization'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Device-Key'],
       maxAge: 600,
     }),
   )
+  // Device pushes can carry a day's punches for the whole company
+  app.use('/integrations', express.json({ limit: '1mb' }))
   app.use(express.json({ limit: '100kb' }))
 
   app.get('/health', (_req, res) => {
     res.json({ ok: true, service: 'aznar-api' })
   })
+  app.use('/cron', cronRouter) // scheduled jobs (Vercel Cron)
+  app.use('/integrations', integrationsRouter) // biometric devices (device key, not a user session)
   app.use('/auth/apay', passwordLinksRouter) // APAY email reset links; everything else under /auth falls through
   app.use('/auth', authRouter)
   app.use('/azone', azoneRouter)

@@ -50,6 +50,48 @@
       "when": 1791079904768,
       "tag": "0006_overtime_request_link",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1793967970992,
+      "tag": "0007_hris_profile",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1793971575923,
+      "tag": "0008_shifts_holidays",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1794019502191,
+      "tag": "0009_phase3_filings_loans",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1794029143923,
+      "tag": "0010_special_pay_final_pay",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1794030062148,
+      "tag": "0011_shipping",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1794039094307,
+      "tag": "0012_phase6_platform",
+      "breakpoints": true
     }
   ]
 }

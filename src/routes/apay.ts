@@ -2,21 +2,37 @@ import bcrypt from 'bcryptjs'
 import { Router, type Request } from 'express'
 import { and, asc, desc, eq, gte, inArray, lte, ne, sql } from 'drizzle-orm'
 import { z } from 'zod'
-import { db, type Exec } from '../db/index.js'
-import { adjustments, announcements, attendance, attendanceOverrides, auditLog, employeeAvatars, employeeRequests, employees, leaves, overtime, payrollLines, payrollPeriods, users } from '../db/schema.js'
+import { config } from '../config.js'
+import { db, type Exec, type Tx } from '../db/index.js'
+import { adjustments, announcements, attendance, attendanceOverrides, auditLog, employeeAvatars, employeeRecordKinds, employeeRecords, employeeRequests, employees, holidays, leaves, overtime, payrollLines, payrollPeriods, shifts, users } from '../db/schema.js'
+import { OFFICIAL_HOLIDAYS } from '../lib/holidays.js'
+import { movementFor, recordLabels, recordSchemas } from '../services/employeeRecords.js'
+import { applyFiling, assertDatesOpen, assertEmployed, filingTitles, isFilingKind, parseFiling } from '../services/filings.js'
 import { badRequest, conflict, forbidden, handler, isUuid, isoDay, notFound, parse, pesoString, uuid } from '../lib/http.js'
-import { staffRoles, type StaffRole } from '../lib/permissions.js'
+import { canUseApay, staffRoles, type StaffRole } from '../lib/permissions.js'
+import { loadRoleMatrix } from '../services/roles.js'
 import { auth, requireAny, requireAuth, requirePermission } from '../middleware/auth.js'
 import { cutoffAttendance, dailyAttendance, punchInstants } from '../services/attendance.js'
 import { manilaDate } from '../lib/dates.js'
 import { audit, getAvatar, getPayrollSettings, notify, saveSetting } from '../services/core.js'
 import { computePeriod, ensureCurrentPeriod, reopenForAttendance, transitionPeriod } from '../services/payroll.js'
 import { temporaryPassword } from './passwordResets.js'
-import { apayAdjustment, apayAnnouncement, apayAudit, apayEmployee, apayEmployeeProfile, apayLeave, apayLine, apayOvertime, apayPeriod, apayRequest } from '../services/serializers.js'
+import { loanLedger } from '../services/loans.js'
+import { specialPayRouter } from './specialPay.js'
+import { reportsRouter } from './reports.js'
+import { shippingRouter } from './shipping.js'
+import { markApplicantHired, platformRouter } from './platform.js'
+import { payslipEmailLog, sendPayslipEmails } from '../services/payslipMail.js'
+import { apayAdjustment, apayAnnouncement, apayAudit, apayEmployee, apayEmployeeProfile, apayEmployeeRecord, apayLeave, apayLine, apayOvertime, apayPeriod, apayRequest } from '../services/serializers.js'
 
 /** HR / payroll operations. Staff accounts only; each write checks a permission. */
 export const apayRouter = Router()
-apayRouter.use(requireAuth('apay'), (req, _res, next) => (staffRoles.includes(auth(req).role as StaffRole) ? next() : next(forbidden())))
+apayRouter.use(requireAuth('apay'), (req, _res, next) => {
+  // Access rights can change while someone is signed in: check the current matrix on every request
+  loadRoleMatrix()
+    .then(() => (staffRoles.includes(auth(req).role as StaffRole) && canUseApay(auth(req).role) ? next() : next(forbidden())))
+    .catch(next)
+})
 
 async function employeeIndex(ids?: string[]) {
   if (ids && !ids.length) return new Map()
@@ -43,15 +59,38 @@ const employeeSchema = z.object({
   taxStatus: z.enum(['S', 'ME', 'S1', 'ME1', 'ME2']),
   bank: z.object({ name: z.string().max(60), account: z.string().max(40) }).optional(),
   govIds: z.object({ sss: z.string().max(30), philhealth: z.string().max(30), pagibig: z.string().max(30), tin: z.string().max(30) }).optional(),
+  // HRIS profile — optional so older clients that don't send them leave the stored values alone
+  middleName: z.string().trim().max(60).optional(),
+  gender: z.enum(['', 'male', 'female']).optional(),
+  civilStatus: z.enum(['', 'single', 'married', 'widowed', 'separated', 'annulled']).optional(),
+  address: z.string().trim().max(300).optional(),
+  permanentAddress: z.string().trim().max(300).optional(),
+  birthday: z.union([isoDay, z.literal('')]).optional(),
+  spouseName: z.string().trim().max(120).optional(),
+  payBasis: z.enum(['monthly', 'daily']).optional(),
+  level: z.string().trim().max(60).optional(),
+  skills: z.array(z.string().trim().min(1).max(60)).max(50).optional(),
+  /** null = company default shift */
+  shiftId: z.uuid().nullable().optional(),
 })
+
+/** A shift being assigned must exist and be active (keeping an already-assigned inactive one is fine). */
+async function checkShift(shiftId: string | null | undefined, current?: string | null, q: Exec = db()) {
+  if (!shiftId || shiftId === current) return
+  const [s] = await q.select({ active: shifts.active }).from(shifts).where(eq(shifts.id, shiftId))
+  if (!s) throw badRequest('shiftId: Unknown shift')
+  if (!s.active) throw badRequest('shiftId: That shift is inactive')
+}
 
 /** Masked values coming back from the UI (e.g. "••••1234") must never overwrite the real ones. */
 const real = (v: string | undefined) => (v && !v.includes('•') && v !== '—' ? v : undefined)
 
 function employeeValues(input: z.infer<typeof employeeSchema>) {
-  const { bank, govIds, email, ...rest } = input
+  const { bank, govIds, email, birthday, skills, ...rest } = input
   const values = {
     ...rest,
+    birthday: birthday === undefined ? undefined : birthday || null,
+    skills: skills && [...new Set(skills)],
     email: email.toLowerCase(),
     bankName: real(bank?.name),
     bankAccount: real(bank?.account),
@@ -60,7 +99,7 @@ function employeeValues(input: z.infer<typeof employeeSchema>) {
     pagibig: real(govIds?.pagibig),
     tin: real(govIds?.tin),
   }
-  return Object.fromEntries(Object.entries(values).filter(([, v]) => v !== undefined)) as typeof rest & { email: string }
+  return Object.fromEntries(Object.entries(values).filter(([, v]) => v !== undefined)) as typeof rest & { email: string; birthday?: string | null; skills?: string[] }
 }
 
 /**
@@ -107,7 +146,8 @@ apayRouter.post(
   '/employees',
   requirePermission('employees.manage'),
   handler(async (req, res) => {
-    const input = parse(employeeSchema, req.body)
+    const { applicantId, ...input } = parse(employeeSchema.extend({ applicantId: z.uuid().optional() }), req.body)
+    await checkShift(input.shiftId)
     const values = employeeValues(input)
     const temp = temporaryPassword()
     const passwordHash = await bcrypt.hash(temp, 10)
@@ -127,7 +167,16 @@ apayRouter.post(
         // HR hands over a temporary password; AZONE makes them choose their own on first sign-in
         mustChangePassword: true,
       })
-      await audit(req, 'Added employee and AZONE account', `${created.firstName} ${created.lastName}`, tx)
+      await tx.insert(employeeRecords).values({
+        employeeId: created.id,
+        kind: 'movement',
+        auto: true,
+        createdById: auth(req).userId,
+        data: { effectiveDate: created.hireDate, type: 'hire', details: `Hired as ${created.position} · ${created.department} (${created.employmentType})`, remarks: '' },
+      })
+      // Hiring from applicant tracking: link the application (and its pre-employment documents) to the 201 file
+      if (applicantId) await markApplicantHired(applicantId, created.id, auth(req).name, tx)
+      await audit(req, applicantId ? 'Hired applicant (employee and AZONE account added)' : 'Added employee and AZONE account', `${created.firstName} ${created.lastName}`, tx)
       return created
     })
     res.status(201)
@@ -140,14 +189,100 @@ apayRouter.put(
   requirePermission('employees.manage'),
   handler(async (req) => {
     const input = parse(employeeSchema, req.body)
-    const [e] = await db()
-      .update(employees)
-      .set(employeeValues(input))
-      .where(eq(employees.id, uuid(req.params.id, 'Employee')))
-      .returning()
-    if (!e) throw notFound('Employee')
-    await audit(req, 'Updated employee', `${e.firstName} ${e.lastName}`)
+    const id = uuid(req.params.id, 'Employee')
+    const e = await db().transaction(async (tx) => {
+      const [before] = await tx.select().from(employees).where(eq(employees.id, id)).for('update')
+      if (!before) throw notFound('Employee')
+      await checkShift(input.shiftId, before.shiftId, tx)
+      const [after] = await tx.update(employees).set(employeeValues(input)).where(eq(employees.id, id)).returning()
+      // Position, department, rate, level and status changes are kept as the employee's movement history
+      const move = movementFor(before, after)
+      if (move) {
+        await tx.insert(employeeRecords).values({
+          employeeId: id,
+          kind: 'movement',
+          auto: true,
+          createdById: auth(req).userId,
+          data: { effectiveDate: manilaDate(), ...move, remarks: '' },
+        })
+      }
+      await audit(req, 'Updated employee', `${after.firstName} ${after.lastName}`, tx)
+      return after
+    })
     return apayEmployee(e)
+  }),
+)
+
+/* ------------------------- Employee 201 file records ------------------------- */
+
+const recordKind = z.enum(employeeRecordKinds)
+
+async function employeeName(id: string) {
+  const [e] = await db().select({ firstName: employees.firstName, lastName: employees.lastName }).from(employees).where(eq(employees.id, id))
+  if (!e) throw notFound('Employee')
+  return `${e.firstName} ${e.lastName}`
+}
+
+/** Every 201-file record of one employee (children, education, trainings, licenses, medical, movement…). */
+apayRouter.get(
+  '/employees/:id/records',
+  handler(async (req) => {
+    const id = uuid(req.params.id, 'Employee')
+    await employeeName(id)
+    const rows = await db().select().from(employeeRecords).where(eq(employeeRecords.employeeId, id)).orderBy(desc(employeeRecords.createdAt))
+    return rows.map(apayEmployeeRecord)
+  }),
+)
+
+apayRouter.post(
+  '/employees/:id/records',
+  requirePermission('employees.manage'),
+  handler(async (req, res) => {
+    const id = uuid(req.params.id, 'Employee')
+    const { kind, data } = parse(z.object({ kind: recordKind, data: z.unknown() }), req.body)
+    if (kind === 'movement' && (data as { type?: string } | null)?.type === 'hire') throw badRequest('The hire entry is logged automatically')
+    const valid = parse(recordSchemas[kind], data) as Record<string, unknown>
+    const name = await employeeName(id)
+    const [row] = await db().insert(employeeRecords).values({ employeeId: id, kind, data: valid, createdById: auth(req).userId }).returning()
+    await audit(req, `Added ${recordLabels[kind]} record`, name)
+    res.status(201)
+    return apayEmployeeRecord(row)
+  }),
+)
+
+/** A record HR may change: it must belong to the employee in the URL and not be an automatic movement entry. */
+async function editableRecord(req: Request) {
+  const employeeId = uuid(req.params.id, 'Employee')
+  const [row] = await db()
+    .select()
+    .from(employeeRecords)
+    .where(and(eq(employeeRecords.id, uuid(req.params.recordId, 'Record')), eq(employeeRecords.employeeId, employeeId)))
+  if (!row) throw notFound('Record')
+  if (row.auto) throw forbidden('Movement logged automatically from employee changes can’t be edited or deleted')
+  return row
+}
+
+apayRouter.put(
+  '/employees/:id/records/:recordId',
+  requirePermission('employees.manage'),
+  handler(async (req) => {
+    const row = await editableRecord(req)
+    const { data } = parse(z.object({ data: z.unknown() }), req.body)
+    const valid = parse(recordSchemas[row.kind], data) as Record<string, unknown>
+    const [updated] = await db().update(employeeRecords).set({ data: valid }).where(eq(employeeRecords.id, row.id)).returning()
+    await audit(req, `Updated ${recordLabels[row.kind]} record`, await employeeName(row.employeeId))
+    return apayEmployeeRecord(updated)
+  }),
+)
+
+apayRouter.delete(
+  '/employees/:id/records/:recordId',
+  requirePermission('employees.manage'),
+  handler(async (req, res) => {
+    const row = await editableRecord(req)
+    await db().delete(employeeRecords).where(eq(employeeRecords.id, row.id))
+    await audit(req, `Deleted ${recordLabels[row.kind]} record`, await employeeName(row.employeeId))
+    res.status(204).end()
   }),
 )
 
@@ -335,7 +470,31 @@ apayRouter.post(
       await audit(req, actionLabels[status], p.label, tx)
       return p
     })
+    // After commit, in the background: a slow mail server never holds up or undoes the release
+    if (status === 'released' && (await getPayrollSettings()).emailPayslips) {
+      void sendPayslipEmails(period.id).catch((e) => console.error('[mail] payslip emails failed:', e instanceof Error ? e.message : e))
+    }
     return apayPeriod(period)
+  }),
+)
+
+/** Payslip email log of a payroll, and whether an email server is set up */
+apayRouter.get(
+  '/periods/:id/payslip-emails',
+  handler(async (req) => ({ configured: !!config.SMTP_HOST, log: await payslipEmailLog(uuid(req.params.id, 'Payroll period')) })),
+)
+
+/** Resend payslip emails — to everyone on a released payroll, or to the listed employees */
+apayRouter.post(
+  '/periods/:id/payslip-emails',
+  requirePermission('payroll.release'),
+  handler(async (req) => {
+    const id = uuid(req.params.id, 'Payroll period')
+    const { employeeIds } = parse(z.object({ employeeIds: z.array(z.uuid()).min(1).max(1000).optional() }), req.body ?? {})
+    const result = await sendPayslipEmails(id, { employeeIds, sentById: auth(req).userId })
+    const [p] = await db().select({ label: payrollPeriods.label }).from(payrollPeriods).where(eq(payrollPeriods.id, id))
+    await audit(req, 'Resent payslip emails', `${p?.label ?? ''} · ${employeeIds ? `${employeeIds.length} employee(s)` : 'everyone'}`)
+    return result
   }),
 )
 
@@ -349,11 +508,19 @@ const adjustmentSchema = z
     name: z.string().trim().min(2).max(80),
     amount: pesoString,
     balance: pesoString.optional(),
+    /** Loans only */
+    loanType: z.enum(['sss', 'pagibig', 'company', 'cash_advance', 'other']).optional(),
+    principal: pesoString.optional(),
+    startDate: isoDay.optional(),
     active: z.boolean().default(true),
   })
   .refine((v) => (v.kind === 'allowance' ? ['de_minimis', 'taxable'] : ['loan', 'other']).includes(v.category), {
     message: 'Category does not match kind',
     path: ['category'],
+  })
+  .refine((v) => !v.principal || !v.balance || Number(v.balance) <= Number(v.principal), {
+    message: 'The balance can’t be more than the amount borrowed',
+    path: ['balance'],
   })
 
 apayRouter.get(
@@ -369,7 +536,14 @@ async function saveAdjustment(req: Request, id?: string) {
   const input = parse(adjustmentSchema, req.body)
   const emp = (await employeeIndex([uuid(input.employeeId, 'Employee')])).get(input.employeeId)
   if (!emp) throw notFound('Employee')
-  const values = { ...input, balance: input.balance ?? null }
+  const loan = input.category === 'loan'
+  const values = {
+    ...input,
+    balance: input.balance ?? null,
+    loanType: loan ? (input.loanType ?? 'other') : null,
+    principal: loan ? (input.principal ?? null) : null,
+    startDate: loan ? (input.startDate ?? null) : null,
+  }
   const [doc] = id
     ? await db().update(adjustments).set(values).where(eq(adjustments.id, id)).returning()
     : await db().insert(adjustments).values(values).returning()
@@ -392,6 +566,20 @@ apayRouter.put(
   '/adjustments/:id',
   requirePermission('adjustments.manage'),
   handler((req) => saveAdjustment(req, uuid(req.params.id, 'Adjustment'))),
+)
+
+/** Loan ledger (checklist #37): every loan with its payments from released payslips. `?employeeId=` for one employee. */
+apayRouter.get(
+  '/loans',
+  handler(async (req) => {
+    const employeeId = typeof req.query.employeeId === 'string' ? uuid(req.query.employeeId, 'Employee') : undefined
+    const list = await loanLedger(employeeId ? [employeeId] : undefined)
+    const emps = await employeeIndex([...new Set(list.map((l) => l.employeeId))])
+    return list.map((l) => {
+      const e = emps.get(l.employeeId)
+      return { ...l, employeeName: e ? `${e.firstName} ${e.lastName}` : 'Unknown' }
+    })
+  }),
 )
 
 /* ---------------------------------- Overtime ---------------------------------- */
@@ -461,64 +649,116 @@ apayRouter.get(
 
 const requestDecisionSchema = z.object({
   status: z.enum(['approved', 'rejected']),
-  /** Required to approve an overtime request: what to pay */
+  /** For overtime: what to pay. Optional when the filing already has its date and hours (the type then follows the date). */
   overtime: z
     .object({
       date: isoDay,
       hours: z.number().min(0.5).max(16).multipleOf(0.5, 'Use whole or half hours'),
-      kind: z.enum(['regular', 'restDay', 'specialHoliday', 'regularHoliday']),
+      kind: z.enum(['regular', 'restDay', 'specialHoliday', 'regularHoliday']).optional(),
     })
     .optional(),
 })
 
+type Decision = z.infer<typeof requestDecisionSchema>
+
 /**
- * Approve or reject an AZONE request. Approving an overtime request also records the hours HR confirms as
- * approved overtime, so they're paid in that day's cut-off (a cut-off past computed is locked; a computed one goes back to draft).
+ * Approve or reject one pending request. Approving a time filing applies it (see services/filings.ts): time records
+ * are corrected or created, official business counts as worked, overtime is recorded for pay. The cut-off that
+ * includes the date goes back to draft if computed; a cut-off under review or later is locked.
  */
+async function decideRequest(req: Request, id: string, { status, overtime: ot }: Decision) {
+  const a = auth(req)
+  const { r, applied } = await db().transaction(async (tx) => {
+    const [r] = await tx
+      .select()
+      .from(employeeRequests)
+      .where(and(eq(employeeRequests.id, id), eq(employeeRequests.status, 'pending')))
+      .for('update')
+    if (!r) throw notFound('Pending request')
+
+    const applied = status === 'approved' && isFilingKind(r.kind) ? await applyFiling(r, a, tx, ot) : undefined
+    const [updated] = await tx.update(employeeRequests).set({ status, decidedBy: a.name }).where(eq(employeeRequests.id, r.id)).returning()
+    // Same connection as the transaction (a second pooled query here could wait on this one)
+    const [emp] = await tx.select({ firstName: employees.firstName, lastName: employees.lastName }).from(employees).where(eq(employees.id, r.employeeId))
+    const who = emp ? `${emp.firstName} ${emp.lastName}` : ''
+    await audit(req, `${status === 'approved' ? 'Approved' : 'Rejected'} ${r.title.toLowerCase()}`, applied?.summary ? `${who} · ${applied.summary}` : who, tx)
+    return { r: updated, applied }
+  })
+  await notify([r.employeeId], {
+    kind: 'request',
+    title: `${r.title} ${status}`,
+    body: applied?.note || `Your ${r.title.toLowerCase()} was ${status} by ${a.name}.`,
+    link: '/app/requests',
+  })
+  return apayRequest(r, (await employeeIndex([r.employeeId])).get(r.employeeId), applied?.overtime)
+}
+
 apayRouter.post(
   '/requests/:id/decision',
   requirePermission('overtime.decide'),
-  handler(async (req) => {
-    const { status, overtime: ot } = parse(requestDecisionSchema, req.body)
-    const id = uuid(req.params.id, 'Request')
-    const a = auth(req)
-    const { r, created } = await db().transaction(async (tx) => {
-      const [r] = await tx
-        .select()
-        .from(employeeRequests)
-        .where(and(eq(employeeRequests.id, id), eq(employeeRequests.status, 'pending')))
-        .for('update')
-      if (!r) throw notFound('Pending request')
+  handler(async (req) => decideRequest(req, uuid(req.params.id, 'Request'), parse(requestDecisionSchema, req.body))),
+)
 
-      let created: typeof overtime.$inferSelect | undefined
-      if (status === 'approved' && r.kind === 'overtime') {
-        if (!ot) throw badRequest('Enter the overtime date, hours and type to approve it')
-        if (ot.date > manilaDate()) throw badRequest('Overtime can’t be approved for a future date')
-        const [period] = await tx
-          .select()
-          .from(payrollPeriods)
-          .where(and(lte(payrollPeriods.startDate, ot.date), gte(payrollPeriods.endDate, ot.date)))
-        if (period) await reopenForAttendance(period.id, tx)
-        ;[created] = await tx
-          .insert(overtime)
-          .values({ employeeId: r.employeeId, date: ot.date, hours: ot.hours, kind: ot.kind, reason: r.details, status: 'approved', decidedBy: a.name, requestId: r.id })
-          .returning()
+/** Approve or reject several requests at once. Each is decided on its own; one failing doesn't stop the rest. */
+apayRouter.post(
+  '/requests/decisions',
+  requirePermission('overtime.decide'),
+  handler(async (req) => {
+    const { ids, status } = parse(z.object({ ids: z.array(z.uuid()).min(1).max(100), status: z.enum(['approved', 'rejected']) }), req.body)
+    const results: { id: string; ok: boolean; error?: string }[] = []
+    for (const id of [...new Set(ids)]) {
+      try {
+        await decideRequest(req, id, { status })
+        results.push({ id, ok: true })
+      } catch (err) {
+        results.push({ id, ok: false, error: err instanceof Error ? err.message : 'Failed' })
       }
-      const [updated] = await tx.update(employeeRequests).set({ status, decidedBy: a.name }).where(eq(employeeRequests.id, r.id)).returning()
-      // Same connection as the transaction (a second pooled query here could wait on this one)
-      const [emp] = await tx.select({ firstName: employees.firstName, lastName: employees.lastName }).from(employees).where(eq(employees.id, r.employeeId))
-      await audit(req, `${status === 'approved' ? 'Approved' : 'Rejected'} ${r.title.toLowerCase()}`, emp ? `${emp.firstName} ${emp.lastName}` : '', tx)
-      return { r: updated, created }
+    }
+    return { results }
+  }),
+)
+
+const hrFilingSchema = z.object({
+  employeeId: z.uuid(),
+  kind: z.enum(['dtr_discrepancy', 'no_dtr', 'undertime', 'official_business', 'overtime']),
+  details: z.string().trim().min(5, 'Give a reason (at least 5 characters)').max(1000),
+  data: z.unknown(),
+  /** File and approve in one step (HR is the approver) */
+  approve: z.boolean().default(false),
+})
+
+/** HR files a time filing on an employee's behalf (e.g. a biometric outage). Optionally approves it at once. */
+apayRouter.post(
+  '/requests',
+  requirePermission('attendance.manage'),
+  handler(async (req, res) => {
+    const input = parse(hrFilingSchema, req.body)
+    const filing = parseFiling(input.kind, input.data)
+    const a = auth(req)
+    const r = await db().transaction(async (tx) => {
+      const [emp] = await tx.select({ firstName: employees.firstName, lastName: employees.lastName }).from(employees).where(eq(employees.id, input.employeeId))
+      if (!emp) throw notFound('Employee')
+      await assertEmployed(input.employeeId, filing.startDate, tx)
+      await assertDatesOpen(filing.startDate, filing.endDate, tx)
+      const [created] = await tx
+        .insert(employeeRequests)
+        .values({
+          employeeId: input.employeeId,
+          kind: input.kind,
+          title: input.kind === 'overtime' ? 'Overtime Request' : filingTitles[input.kind],
+          details: input.details,
+          data: filing.data,
+          startDate: filing.startDate,
+          endDate: filing.endDate,
+          filedById: a.userId,
+        })
+        .returning()
+      await audit(req, `Filed ${created.title.toLowerCase()} on behalf of employee`, `${emp.firstName} ${emp.lastName} · ${filing.startDate}`, tx)
+      return created
     })
-    await notify([r.employeeId], {
-      kind: 'request',
-      title: `${r.title} ${status}`,
-      body: created
-        ? `${created.hours} overtime hour${created.hours === 1 ? '' : 's'} on ${created.date} will be paid in that cut-off.`
-        : `Your ${r.title.toLowerCase()} was ${status} by ${a.name}.`,
-      link: '/app/requests',
-    })
-    return apayRequest(r, (await employeeIndex([r.employeeId])).get(r.employeeId), created)
+    res.status(201)
+    if (input.approve) return decideRequest(req, r.id, { status: 'approved' })
+    return apayRequest(r, (await employeeIndex([r.employeeId])).get(r.employeeId))
   }),
 )
 
@@ -708,6 +948,8 @@ const settingsSchema = z.object({
   roundLateTo: z.coerce.number().int().min(1).max(60),
   requireTwoStepApproval: z.boolean(),
   autoPublishToAzone: z.boolean(),
+  emailPayslips: z.boolean().optional(),
+  thirteenthMonthAuto: z.boolean().optional(),
 })
 
 apayRouter.get(
@@ -728,9 +970,227 @@ apayRouter.put(
   }),
 )
 
+/* ---------------------------------- Holidays ---------------------------------- */
+
+const holidaySchema = z.object({
+  date: isoDay,
+  name: z.string().trim().min(2).max(100),
+  type: z.enum(['regular', 'special']),
+})
+
+/**
+ * A holiday changes attendance and pay for its cut-off. Approved/released payrolls are locked, so their
+ * dates can't change; a computed payroll goes back to draft so it's recomputed with the new calendar.
+ */
+async function reopenPeriodsCovering(dates: string[], tx: Tx) {
+  for (const date of new Set(dates)) {
+    const [p] = await tx
+      .select({ id: payrollPeriods.id, label: payrollPeriods.label, status: payrollPeriods.status })
+      .from(payrollPeriods)
+      .where(and(lte(payrollPeriods.startDate, date), gte(payrollPeriods.endDate, date)))
+    if (!p) continue
+    if (p.status !== 'draft' && p.status !== 'computed') throw conflict(`${p.label} payroll is already ${p.status} — its holidays can’t be changed`)
+    await reopenForAttendance(p.id, tx)
+  }
+}
+
+const apayHoliday = (h: typeof holidays.$inferSelect) => ({ date: h.date, name: h.name, type: h.type })
+
+apayRouter.get(
+  '/holidays',
+  handler(async () => (await db().select().from(holidays).orderBy(asc(holidays.date))).map(apayHoliday)),
+)
+
+apayRouter.post(
+  '/holidays',
+  requirePermission('settings.manage'),
+  handler(async (req, res) => {
+    const input = parse(holidaySchema, req.body)
+    const row = await db().transaction(async (tx) => {
+      const [dup] = await tx.select().from(holidays).where(eq(holidays.date, input.date))
+      if (dup) throw conflict(`${input.date} is already a holiday (${dup.name})`)
+      await reopenPeriodsCovering([input.date], tx)
+      const [created] = await tx.insert(holidays).values(input).returning()
+      await audit(req, 'Added holiday', `${created.name} · ${created.date}`, tx)
+      return created
+    })
+    res.status(201)
+    return apayHoliday(row)
+  }),
+)
+
+apayRouter.put(
+  '/holidays/:date',
+  requirePermission('settings.manage'),
+  handler(async (req) => {
+    const date = parse(isoDay, req.params.date)
+    const input = parse(holidaySchema, req.body)
+    const row = await db().transaction(async (tx) => {
+      const [cur] = await tx.select().from(holidays).where(eq(holidays.date, date))
+      if (!cur) throw notFound('Holiday')
+      if (input.date !== date) {
+        const [dup] = await tx.select().from(holidays).where(eq(holidays.date, input.date))
+        if (dup) throw conflict(`${input.date} is already a holiday (${dup.name})`)
+      }
+      if (input.date !== date || input.type !== cur.type) await reopenPeriodsCovering([date, input.date], tx)
+      const [updated] = await tx.update(holidays).set(input).where(eq(holidays.date, date)).returning()
+      await audit(req, 'Updated holiday', `${updated.name} · ${updated.date}`, tx)
+      return updated
+    })
+    return apayHoliday(row)
+  }),
+)
+
+apayRouter.delete(
+  '/holidays/:date',
+  requirePermission('settings.manage'),
+  handler(async (req, res) => {
+    const date = parse(isoDay, req.params.date)
+    await db().transaction(async (tx) => {
+      const [cur] = await tx.select().from(holidays).where(eq(holidays.date, date))
+      if (!cur) throw notFound('Holiday')
+      await reopenPeriodsCovering([date], tx)
+      await tx.delete(holidays).where(eq(holidays.date, date))
+      await audit(req, 'Removed holiday', `${cur.name} · ${cur.date}`, tx)
+    })
+    res.status(204).end()
+  }),
+)
+
+/** Add the proclaimed nationwide holidays APAY ships with. Dates already in the calendar (incl. HR's edits) are kept. */
+apayRouter.post(
+  '/holidays/load-official',
+  requirePermission('settings.manage'),
+  handler(async (req) => {
+    const added = await db().transaction(async (tx) => {
+      const existing = new Set((await tx.select({ date: holidays.date }).from(holidays)).map((h) => h.date))
+      const missing = OFFICIAL_HOLIDAYS.filter((h) => !existing.has(h.date))
+      if (!missing.length) return 0
+      // Locked cut-offs keep their numbers: skip holidays that fall inside them
+      const locked = await tx
+        .select({ start: payrollPeriods.startDate, end: payrollPeriods.endDate })
+        .from(payrollPeriods)
+        .where(inArray(payrollPeriods.status, ['review', 'approved', 'released']))
+      const addable = missing.filter((h) => !locked.some((p) => p.start <= h.date && h.date <= p.end))
+      if (!addable.length) return 0
+      await reopenPeriodsCovering(
+        addable.map((h) => h.date),
+        tx,
+      )
+      await tx.insert(holidays).values(addable)
+      await audit(req, 'Loaded official holidays', `${addable.length} dates`, tx)
+      return addable.length
+    })
+    return { added }
+  }),
+)
+
+/* ----------------------------------- Shifts ----------------------------------- */
+
+const clockMinutes = z.number().int().min(0).max(1439)
+const shiftSchema = z
+  .object({
+    code: z.string().trim().toUpperCase().min(1).max(12).regex(/^[A-Z0-9_-]+$/, 'Letters, numbers, - or _ only'),
+    name: z.string().trim().min(2).max(60),
+    startMinutes: clockMinutes,
+    endMinutes: clockMinutes,
+    breakMinutes: z.number().int().min(0).max(240),
+    restDays: z.array(z.number().int().min(0).max(6)).max(6),
+    active: z.boolean().default(true),
+  })
+  .refine((s) => s.startMinutes !== s.endMinutes, { message: 'Start and end can’t be the same', path: ['endMinutes'] })
+  .refine((s) => ((s.endMinutes - s.startMinutes + 1440) % 1440) > s.breakMinutes, { message: 'The break is longer than the shift', path: ['breakMinutes'] })
+
+const apayShift = (s: typeof shifts.$inferSelect, assigned = 0) => ({
+  id: s.id,
+  code: s.code,
+  name: s.name,
+  startMinutes: s.startMinutes,
+  endMinutes: s.endMinutes,
+  breakMinutes: s.breakMinutes,
+  restDays: [...s.restDays].sort(),
+  active: s.active,
+  employees: assigned,
+})
+
+apayRouter.get(
+  '/shifts',
+  handler(async () => {
+    const [rows, counts] = await Promise.all([
+      db().select().from(shifts).orderBy(asc(shifts.code)),
+      db()
+        .select({ shiftId: employees.shiftId, n: sql<number>`count(*)::int` })
+        .from(employees)
+        .where(ne(employees.status, 'resigned'))
+        .groupBy(employees.shiftId),
+    ])
+    const by = new Map(counts.map((c) => [c.shiftId, c.n]))
+    return rows.map((s) => apayShift(s, by.get(s.id) ?? 0))
+  }),
+)
+
+apayRouter.post(
+  '/shifts',
+  requirePermission('settings.manage'),
+  handler(async (req, res) => {
+    const input = parse(shiftSchema, req.body)
+    const [dup] = await db().select({ id: shifts.id }).from(shifts).where(eq(shifts.code, input.code))
+    if (dup) throw conflict(`Shift code ${input.code} is already used`)
+    const [row] = await db().insert(shifts).values(input).returning()
+    await audit(req, 'Added shift', `${row.code} · ${row.name}`)
+    res.status(201)
+    return apayShift(row)
+  }),
+)
+
+apayRouter.put(
+  '/shifts/:id',
+  requirePermission('settings.manage'),
+  handler(async (req) => {
+    const id = uuid(req.params.id, 'Shift')
+    const input = parse(shiftSchema, req.body)
+    const [dup] = await db()
+      .select({ id: shifts.id })
+      .from(shifts)
+      .where(and(eq(shifts.code, input.code), ne(shifts.id, id)))
+    if (dup) throw conflict(`Shift code ${input.code} is already used`)
+    const [row] = await db().update(shifts).set(input).where(eq(shifts.id, id)).returning()
+    if (!row) throw notFound('Shift')
+    await audit(req, 'Updated shift', `${row.code} · ${row.name}`)
+    return apayShift(row)
+  }),
+)
+
+apayRouter.delete(
+  '/shifts/:id',
+  requirePermission('settings.manage'),
+  handler(async (req, res) => {
+    const id = uuid(req.params.id, 'Shift')
+    const [used] = await db().select({ id: employees.id }).from(employees).where(eq(employees.shiftId, id)).limit(1)
+    if (used) throw conflict('Employees are still assigned to this shift — move them first, or mark it inactive')
+    const [row] = await db().delete(shifts).where(eq(shifts.id, id)).returning()
+    if (!row) throw notFound('Shift')
+    await audit(req, 'Deleted shift', `${row.code} · ${row.name}`)
+    res.status(204).end()
+  }),
+)
+
 /* ----------------------------------- Audit ----------------------------------- */
 
 apayRouter.get(
   '/audit',
+  requirePermission('settings.manage'),
   handler(async () => (await db().select().from(auditLog).orderBy(desc(auditLog.createdAt)).limit(100)).map(apayAudit)),
 )
+
+/* Phase 2B: one-time entries, VL conversion, 13th month, final pay */
+apayRouter.use(specialPayRouter)
+
+/* Phase 4: reports */
+apayRouter.use(reportsRouter)
+
+/* Phase 5: shipping */
+apayRouter.use(shippingRouter)
+
+/* Phase 6: platform (access rights, privacy, devices, geo-fencing, backup, applicants) */
+apayRouter.use(platformRouter)

@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import bcrypt from 'bcryptjs'
-import { and, desc, eq, gte, inArray, lt, lte, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, inArray, lt, lte, ne, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
 import {
@@ -9,18 +9,27 @@ import {
   attendance,
   employeeAvatars,
   employeeRequests,
+  holidays,
   employees,
   leaves,
   notifications,
   payrollLines,
   payrollPeriods,
   users,
+  type GeoPoint,
 } from '../db/schema.js'
 import { badRequest, conflict, forbidden, handler, isoDay, notFound, parse, uuid } from '../lib/http.js'
-import { eachDay, isWeekend, lastDayOfMonth, manilaDate } from '../lib/dates.js'
+import { eachDay, lastDayOfMonth, manilaDate } from '../lib/dates.js'
 import { auth, employeeIdOf, requireAuth, signToken } from '../middleware/auth.js'
 import { employeeDays } from '../services/attendance.js'
+import { employeeShifts, isWorkday } from '../services/schedule.js'
+import { assertDatesOpen, assertEmployed, isFilingKind, parseFiling, structuredKinds } from '../services/filings.js'
+import { loansOf } from '../services/loans.js'
+import { leaveBalances } from '../services/leaveBalances.js'
 import { getAvatar, getHolidays, getSetting, type CompanyInfo } from '../services/core.js'
+import { getGeofence, getPrivacy, tagLocation } from '../services/platform.js'
+import { answerInquiry, inquiryAiEnabled } from '../services/inquiry.js'
+import rateLimit from 'express-rate-limit'
 import { azoneAnnouncement, azoneDay, azoneEmployee, azoneLeave, azoneNotification, azonePayslip, azoneRequest } from '../services/serializers.js'
 
 /** Employee self-service. Every route acts only on the signed-in employee's own data. */
@@ -206,12 +215,22 @@ azoneRouter.get(
 
 const punchOrder = ['timeIn', 'breakOut', 'breakIn', 'timeOut'] as const
 
+const geoInput = z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180), accuracy: z.number().min(0).max(100000) })
+
 azoneRouter.post(
   '/attendance/punch',
   handler(async (req) => {
-    const { kind } = parse(z.object({ kind: z.enum(punchOrder) }), req.body)
+    const { kind, geo } = parse(z.object({ kind: z.enum(punchOrder), geo: geoInput.nullish() }), req.body)
     const employeeId = employeeIdOf(req)
     const today = manilaDate()
+    // Geo-tagging (checklist #88): HR decides in APAY whether location is ignored, recorded or required
+    const fence = await getGeofence()
+    let tag: GeoPoint | undefined
+    if (fence.mode !== 'off' && geo) tag = tagLocation(geo, fence.sites)
+    if (fence.mode === 'enforce') {
+      if (!tag) throw badRequest('Turn on location for AZONE to punch in or out')
+      if (tag.outside) throw forbidden(`You’re ${tag.distance!.toLocaleString('en-PH')} m from ${tag.site} — punch in at an allowed site`)
+    }
     await db().transaction(async (tx) => {
       await tx.insert(attendance).values({ employeeId, date: today, source: 'azone' }).onConflictDoNothing()
       const [record] = await tx
@@ -224,11 +243,79 @@ azoneRouter.post(
       if (next !== kind) throw conflict(next ? `Next punch should be ${next}` : 'You have already timed out today')
       await tx
         .update(attendance)
-        .set({ [kind]: new Date() })
+        .set({ [kind]: new Date(), ...(tag ? { geo: { ...(record.geo ?? {}), [kind]: tag } } : {}) })
         .where(eq(attendance.id, record.id))
     })
     const [day] = await employeeDays(employeeId, today, today)
-    return azoneDay(day)
+    return { ...azoneDay(day), geo: tag ?? null }
+  }),
+)
+
+/** The location rule the phone should follow before punching */
+azoneRouter.get(
+  '/attendance/geofence',
+  handler(async () => {
+    const f = await getGeofence()
+    return { mode: f.mode, sites: f.sites.map((s) => ({ name: s.name, lat: s.lat, lng: s.lng, radius: s.radius })) }
+  }),
+)
+
+/* ------------------------------- AI inquiry (#81) ------------------------------- */
+
+// Each question can call the Claude API: keep one employee from running up the bill
+const inquiryLimiter = rateLimit({ windowMs: 60 * 60_000, limit: 30, keyGenerator: (req) => req.auth?.userId ?? 'anon', standardHeaders: 'draft-8', legacyHeaders: false, message: { message: 'Too many questions — try again in a while' } })
+
+azoneRouter.get(
+  '/inquiry',
+  handler(async () => ({ ai: inquiryAiEnabled() })),
+)
+
+azoneRouter.post(
+  '/inquiry',
+  inquiryLimiter,
+  handler(async (req) => {
+    const { question, history } = parse(
+      z.object({
+        question: z.string().trim().min(2).max(1000),
+        history: z.array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().max(4000) })).max(12).default([]),
+      }),
+      req.body,
+    )
+    return answerInquiry(employeeIdOf(req), question, history)
+  }),
+)
+
+/* ------------------------------- Data privacy ------------------------------- */
+
+azoneRouter.get(
+  '/privacy',
+  handler(async (req) => {
+    const [p, e] = await Promise.all([getPrivacy(), me(employeeIdOf(req))])
+    return {
+      version: p.noticeVersion,
+      notice: p.notice,
+      consentAt: e.privacyConsentAt?.toISOString() ?? null,
+      consentVersion: e.privacyConsentVersion || null,
+      /** False = show the notice and ask them to acknowledge it */
+      current: e.privacyConsentVersion === p.noticeVersion,
+    }
+  }),
+)
+
+azoneRouter.post(
+  '/privacy/consent',
+  handler(async (req) => {
+    const { version } = parse(z.object({ version: z.string().min(1).max(30) }), req.body)
+    const p = await getPrivacy()
+    if (version !== p.noticeVersion) throw conflict('The privacy notice was updated — please read the new version')
+    const at = new Date()
+    const [e] = await db()
+      .update(employees)
+      .set({ privacyConsentAt: at, privacyConsentVersion: version })
+      .where(eq(employees.id, employeeIdOf(req)))
+      .returning()
+    await db().insert(auditLog).values({ actor: `${e.firstName} ${e.lastName}`, actorId: auth(req).userId, action: 'Acknowledged the privacy notice', target: `version ${version}` })
+    return { version, consentAt: at.toISOString(), current: true }
   }),
 )
 
@@ -248,12 +335,13 @@ azoneRouter.get(
     const today = manilaDate()
     const month = today.slice(0, 7)
     const [y, m] = month.split('-').map(Number)
-    const holidays = await getHolidays()
+    const employeeId = employeeIdOf(req)
+    const [calendar, shift] = await Promise.all([getHolidays(), employeeShifts([employeeId]).then((s) => s.get(employeeId)!)])
     const end = `${month}-${String(lastDayOfMonth(y, m)).padStart(2, '0')}`
-    const days = await employeeDays(employeeIdOf(req), `${month}-01`, today)
+    const days = await employeeDays(employeeId, `${month}-01`, today)
     return {
       presentDays: days.filter((d) => d.status === 'present' || d.status === 'late').length,
-      workingDays: eachDay(`${month}-01`, end).filter((d) => !isWeekend(d) && !holidays.has(d)).length,
+      workingDays: eachDay(`${month}-01`, end).filter((d) => isWorkday(d, shift, calendar)).length,
       lateCount: days.filter((d) => d.status === 'late').length,
       // Today isn't an absence yet
       absences: days.filter((d) => d.status === 'absent' && d.date < today).length,
@@ -262,30 +350,6 @@ azoneRouter.get(
 )
 
 /* ---------------------------------- Leaves ---------------------------------- */
-
-const leaveLabels = { vacation: 'Vacation Leave', sick: 'Sick Leave', emergency: 'Emergency Leave', birthday: 'Birthday Leave' } as const
-type PaidLeave = keyof typeof leaveLabels
-
-async function leaveBalances(employeeId: string) {
-  const e = await me(employeeId)
-  const credits: Record<PaidLeave, number> = {
-    vacation: e.vacationCredits,
-    sick: e.sickCredits,
-    emergency: e.emergencyCredits,
-    birthday: e.birthdayCredits,
-  }
-  const year = manilaDate().slice(0, 4)
-  const taken = await db()
-    .select()
-    .from(leaves)
-    .where(and(eq(leaves.employeeId, employeeId), inArray(leaves.status, ['approved', 'pending']), gte(leaves.startDate, `${year}-01-01`)))
-  return (Object.keys(leaveLabels) as PaidLeave[]).map((type) => {
-    const total = credits[type]
-    const days = (status: string) => taken.filter((l) => l.type === type && l.status === status).reduce((s, l) => s + l.days, 0)
-    const used = days('approved')
-    return { type, label: leaveLabels[type], total, used, available: Math.max(0, total - used - days('pending')) }
-  })
-}
 
 azoneRouter.get(
   '/leaves/balances',
@@ -319,8 +383,8 @@ azoneRouter.post(
   handler(async (req, res) => {
     const input = parse(leaveSchema, req.body)
     const employeeId = employeeIdOf(req)
-    const holidays = await getHolidays()
-    const days = eachDay(input.startDate, input.endDate).filter((d) => !isWeekend(d) && !holidays.has(d)).length
+    const [calendar, shift] = await Promise.all([getHolidays(), employeeShifts([employeeId]).then((m) => m.get(employeeId)!)])
+    const days = eachDay(input.startDate, input.endDate).filter((d) => isWorkday(d, shift, calendar)).length
     if (days === 0) throw badRequest('The selected dates are all rest days or holidays')
 
     const balance = (await leaveBalances(employeeId)).find((b) => b.type === input.type)!
@@ -361,6 +425,11 @@ const requestTitles = {
   solo_parent_leave: 'Solo Parent Leave',
   study_leave: 'Study Leave',
   other: 'Other Request',
+  // Time filings: structured `data` (services/filings.ts); `details` is the reason
+  dtr_discrepancy: 'DTR Discrepancy',
+  no_dtr: 'No DTR',
+  undertime: 'Undertime',
+  official_business: 'Official Business',
 } as const
 const requestKinds = Object.keys(requestTitles) as [keyof typeof requestTitles, ...(keyof typeof requestTitles)[]]
 
@@ -380,14 +449,40 @@ azoneRouter.get(
 azoneRouter.post(
   '/requests',
   handler(async (req, res) => {
-    const input = parse(z.object({ kind: z.enum(requestKinds), details: z.string().trim().min(5).max(1000) }), req.body)
-    const [r] = await db()
-      .insert(employeeRequests)
-      .values({ employeeId: employeeIdOf(req), kind: input.kind, title: requestTitles[input.kind], details: input.details })
-      .returning()
+    const input = parse(z.object({ kind: z.enum(requestKinds), details: z.string().trim().min(5).max(1000), data: z.unknown().optional() }), req.body)
+    const employeeId = employeeIdOf(req)
+    // Time filings carry structured data (required, except overtime where older app versions send text only)
+    const structured = isFilingKind(input.kind) && (structuredKinds.includes(input.kind) || input.data !== undefined)
+    if (isFilingKind(input.kind) && structuredKinds.includes(input.kind) && input.data === undefined) throw badRequest('data: Required for this kind of filing')
+    const filing = structured && isFilingKind(input.kind) ? parseFiling(input.kind, input.data) : null
+    const r = await db().transaction(async (tx) => {
+      if (filing) {
+        await assertEmployed(employeeId, filing.startDate, tx)
+        await assertDatesOpen(filing.startDate, filing.endDate, tx)
+      }
+      const [created] = await tx
+        .insert(employeeRequests)
+        .values({
+          employeeId,
+          kind: input.kind,
+          title: requestTitles[input.kind],
+          details: input.details,
+          ...(filing ? { data: filing.data, startDate: filing.startDate, endDate: filing.endDate } : {}),
+        })
+        .returning()
+      return created
+    })
     res.status(201)
     return azoneRequest(r)
   }),
+)
+
+/* ----------------------------------- Loans ----------------------------------- */
+
+/** The employee's own loans with the payments made from released payslips (checklist #78). */
+azoneRouter.get(
+  '/loans',
+  handler(async (req) => loansOf(employeeIdOf(req))),
 )
 
 /* ------------------------------- Announcements ------------------------------- */
@@ -471,6 +566,11 @@ azoneRouter.get(
     const company = await getSetting<CompanyInfo | null>('company', null)
     if (!company) throw notFound('Company information')
     const today = manilaDate()
-    return { ...company, holidays: company.holidays.filter((h) => h.date >= today) }
+    // Upcoming holidays come from APAY's holiday calendar (same shape AZONE has always received)
+    const upcoming = await db().select().from(holidays).where(gte(holidays.date, today)).orderBy(asc(holidays.date))
+    return {
+      ...company,
+      holidays: upcoming.map((h) => ({ date: h.date, name: h.name, type: h.type === 'regular' ? 'Regular' : 'Special' })),
+    }
   }),
 )

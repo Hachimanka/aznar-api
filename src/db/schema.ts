@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { boolean, date, index, integer, jsonb, numeric, pgTable, real, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
+import { boolean, date, index, integer, jsonb, numeric, pgTable, real, text, timestamp, uniqueIndex, uuid, type AnyPgColumn } from 'drizzle-orm/pg-core'
 
 /**
  * Supabase (PostgreSQL) schema.
@@ -25,6 +25,9 @@ const employeeRef = () =>
     .references(() => employees.id, { onDelete: 'cascade' })
 
 export const approvalStatus = ['pending', 'approved', 'rejected'] as const
+
+/** Where a punch was made: degrees, accuracy in metres, and distance from the nearest allowed site (if any are set) */
+export type GeoPoint = { lat: number; lng: number; accuracy: number; site?: string; distance?: number; outside?: boolean }
 
 /* -------------------------------- Employees -------------------------------- */
 
@@ -63,14 +66,111 @@ export const employees = pgTable(
     emergencyName: text('emergency_name').notNull().default(''),
     emergencyRelation: text('emergency_relation').notNull().default(''),
     emergencyPhone: text('emergency_phone').notNull().default(''),
+    // HRIS profile (Phase 1). `address` above is the present address.
+    middleName: text('middle_name').notNull().default(''),
+    gender: text('gender', { enum: ['', 'male', 'female'] })
+      .notNull()
+      .default(''),
+    civilStatus: text('civil_status', { enum: ['', 'single', 'married', 'widowed', 'separated', 'annulled'] })
+      .notNull()
+      .default(''),
+    permanentAddress: text('permanent_address').notNull().default(''),
+    spouseName: text('spouse_name').notNull().default(''),
+    /** How the rate is quoted; payroll still computes from monthlyBasic (daily-paid computation is Phase 2) */
+    payBasis: text('pay_basis', { enum: ['monthly', 'daily'] })
+      .notNull()
+      .default('monthly'),
+    /** Job level / rank, e.g. "Rank & File", "Supervisor", "Officer" */
+    level: text('level').notNull().default(''),
+    skills: jsonb('skills')
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    /** Assigned shift; null = the company default (Settings shift start, 8-hour day, Mon–Fri) */
+    shiftId: uuid('shift_id').references((): AnyPgColumn => shifts.id, { onDelete: 'set null' }),
+    /** Last day of work, set when the employee resigns or is separated (final pay is computed up to here) */
+    separationDate: day('separation_date'),
+    separationReason: text('separation_reason', { enum: ['', 'resignation', 'end_of_contract', 'termination', 'retirement', 'redundancy', 'death', 'other'] })
+      .notNull()
+      .default(''),
     vacationCredits: integer('vacation_credits').notNull().default(15),
     sickCredits: integer('sick_credits').notNull().default(15),
     emergencyCredits: integer('emergency_credits').notNull().default(3),
     birthdayCredits: integer('birthday_credits').notNull().default(1),
+    /** Data privacy (checklist #86): when the employee acknowledged the privacy notice, and which version */
+    privacyConsentAt: instant('privacy_consent_at'),
+    privacyConsentVersion: text('privacy_consent_version').notNull().default(''),
+    /** Set when personal data was erased after the retention period (the payroll history stays, without identity) */
+    anonymizedAt: instant('anonymized_at'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
   (t) => [index('employees_department_idx').on(t.department), index('employees_status_idx').on(t.status)],
+).enableRLS()
+
+/* ------------------------------ Shifts & holidays ------------------------------ */
+
+/**
+ * Shift codes. Times are minutes after midnight (Manila); an end earlier than the start runs past midnight.
+ * `restDays` are weekdays 0 = Sunday … 6 = Saturday.
+ */
+export const shifts = pgTable('shifts', {
+  id: id(),
+  code: text('code').notNull().unique(),
+  name: text('name').notNull(),
+  startMinutes: integer('start_minutes').notNull(),
+  endMinutes: integer('end_minutes').notNull(),
+  breakMinutes: integer('break_minutes').notNull().default(60),
+  restDays: jsonb('rest_days')
+    .$type<number[]>()
+    .notNull()
+    .default(sql`'[0,6]'::jsonb`),
+  active: boolean('active').notNull().default(true),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}).enableRLS()
+
+/** Holiday calendar used for attendance and holiday pay. Pre-loaded from the proclamations; HR maintains it. */
+export const holidays = pgTable('holidays', {
+  date: day('date').primaryKey(),
+  name: text('name').notNull(),
+  type: text('type', { enum: ['regular', 'special'] }).notNull(),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}).enableRLS()
+
+export const employeeRecordKinds = [
+  'child',
+  'education',
+  'employment_history',
+  'training',
+  'certification',
+  'medical',
+  'appraisal',
+  'disciplinary',
+  'asset',
+  'movement',
+] as const
+export type EmployeeRecordKind = (typeof employeeRecordKinds)[number]
+
+/**
+ * Repeating parts of an employee's 201 file (children, education, trainings, licenses, medical results,
+ * appraisals, disciplinary actions, assets, movement history). `data` is validated per kind in
+ * src/services/employeeRecords.ts. `auto` rows (movement logged on employee changes) can't be edited.
+ */
+export const employeeRecords = pgTable(
+  'employee_records',
+  {
+    id: id(),
+    employeeId: employeeRef(),
+    kind: text('kind', { enum: employeeRecordKinds }).notNull(),
+    data: jsonb('data').$type<Record<string, unknown>>().notNull(),
+    auto: boolean('auto').notNull().default(false),
+    createdById: uuid('created_by_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index('employee_records_employee_kind_idx').on(t.employeeId, t.kind)],
 ).enableRLS()
 
 /* ----------------------------------- Users ----------------------------------- */
@@ -123,6 +223,10 @@ export const attendance = pgTable(
     source: text('source', { enum: ['azone', 'biometric', 'manual', 'upload'] })
       .notNull()
       .default('azone'),
+    /** Geo-tag of each AZONE punch (checklist #88), keyed by punch kind */
+    geo: jsonb('geo').$type<Partial<Record<'timeIn' | 'breakOut' | 'breakIn' | 'timeOut', GeoPoint>>>(),
+    /** Biometric device that sent the punches, if any */
+    deviceId: uuid('device_id').references((): AnyPgColumn => biometricDevices.id, { onDelete: 'set null' }),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -165,15 +269,27 @@ export const employeeRequests = pgTable(
         'study_leave',
         'other',
         'reimbursement',
+        // Time filings (Phase 3): structured `data`, applied to attendance when approved
+        'dtr_discrepancy',
+        'no_dtr',
+        'undertime',
+        'official_business',
       ],
     }).notNull(),
     title: text('title').notNull(),
     details: text('details').notNull(),
     status: text('status', { enum: approvalStatus }).notNull().default('pending'),
     decidedBy: text('decided_by'),
+    /** Structured fields of a time filing (see services/filings.ts); null for free-text requests */
+    data: jsonb('data').$type<Record<string, unknown>>(),
+    /** Dates the filing covers, for date-range lookups (official business can span days) */
+    startDate: day('start_date'),
+    endDate: day('end_date'),
+    /** Set when HR filed it on the employee's behalf in APAY */
+    filedById: uuid('filed_by_id').references((): AnyPgColumn => users.id, { onDelete: 'set null' }),
     createdAt: createdAt(),
   },
-  (t) => [index('requests_employee_idx').on(t.employeeId)],
+  (t) => [index('requests_employee_idx').on(t.employeeId), index('requests_kind_dates_idx').on(t.kind, t.status, t.startDate, t.endDate)],
 ).enableRLS()
 
 export const overtime = pgTable(
@@ -208,6 +324,10 @@ export const adjustments = pgTable(
     name: text('name').notNull(),
     amount: money('amount').notNull(),
     balance: money('balance'),
+    /** Loans only: type, amount borrowed and when deductions started */
+    loanType: text('loan_type', { enum: ['sss', 'pagibig', 'company', 'cash_advance', 'other'] }),
+    principal: money('principal'),
+    startDate: day('start_date'),
     active: boolean('active').notNull().default(true),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
@@ -238,7 +358,44 @@ export const payrollPeriods = pgTable('payroll_periods', {
   updatedAt: updatedAt(),
 }).enableRLS()
 
-export type LineItem = { label: string; amount: string }
+/** A payslip earning/deduction. `adjustmentId` ties a deduction to its loan (lines computed before Phase 3 match by label). */
+export type LineItem = {
+  label: string
+  amount: string
+  adjustmentId?: string
+  /** One-time earnings: what it is, and how much of it is tax-exempt */
+  kind?: PayEntryKind
+  exempt?: string
+  /** Leave conversion: days converted */
+  days?: number
+  payEntryId?: string
+}
+
+export const payEntryKinds = ['thirteenth_month', 'bonus', 'leave_conversion', 'other_taxable', 'other_non_taxable', 'deduction'] as const
+export type PayEntryKind = (typeof payEntryKinds)[number]
+
+/**
+ * One-time entries for one cut-off (Phase 2B): bonuses, leave conversion, other earnings or deductions.
+ * The 13th month is added automatically to the December 16–31 cut-off (it can also be entered here by hand).
+ */
+export const payEntries = pgTable(
+  'pay_entries',
+  {
+    id: id(),
+    periodId: uuid('period_id')
+      .notNull()
+      .references((): AnyPgColumn => payrollPeriods.id, { onDelete: 'cascade' }),
+    employeeId: employeeRef(),
+    kind: text('kind', { enum: payEntryKinds }).notNull(),
+    label: text('label').notNull(),
+    /** Fixed amount; for leave conversion it's computed from `days` × the daily rate when the payroll is computed */
+    amount: money('amount').notNull().default('0'),
+    days: real('days'),
+    createdById: uuid('created_by_id').references((): AnyPgColumn => users.id, { onDelete: 'set null' }),
+    createdAt: createdAt(),
+  },
+  (t) => [index('pay_entries_period_idx').on(t.periodId), index('pay_entries_employee_idx').on(t.employeeId)],
+).enableRLS()
 
 /** One employee's computed pay for one cut-off. Frozen once the period is approved. */
 export const payrollLines = pgTable(
@@ -255,10 +412,14 @@ export const payrollLines = pgTable(
     department: text('department').notNull(),
     monthlyBasic: money('monthly_basic').notNull(),
     basicPay: money('basic_pay').notNull(),
+    holidayPay: money('holiday_pay').notNull().default('0'),
+    nightDiffPay: money('night_diff_pay').notNull().default('0'),
     overtimePay: money('overtime_pay').notNull(),
     allowances: money('allowances').notNull(),
     absencesDeduction: money('absences_deduction').notNull(),
     lateDeduction: money('late_deduction').notNull(),
+    /** One-time earnings (13th month, bonuses, leave conversion…), itemized in extraItems */
+    extraEarnings: money('extra_earnings').notNull().default('0'),
     grossPay: money('gross_pay').notNull(),
     sss: money('sss').notNull(),
     philhealth: money('philhealth').notNull(),
@@ -276,6 +437,10 @@ export const payrollLines = pgTable(
       .notNull()
       .default(sql`'[]'::jsonb`),
     deductionItems: jsonb('deduction_items')
+      .$type<LineItem[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    extraItems: jsonb('extra_items')
       .$type<LineItem[]>()
       .notNull()
       .default(sql`'[]'::jsonb`),
@@ -305,6 +470,159 @@ export const attendanceOverrides = pgTable(
   (t) => [uniqueIndex('attendance_overrides_period_employee_uq').on(t.periodId, t.employeeId)],
 ).enableRLS()
 
+export type FinalPayItem = { key: string; label: string; amount: string; note?: string; /** HR can untick an item */ included: boolean }
+export type ClearanceItem = { key: string; label: string; done: boolean; note?: string }
+
+/**
+ * Clearance & final pay (checklist #36): one statement per separated employee. Draft while HR works on it;
+ * approved locks the figures; released settles the loans and marks the employee resigned.
+ */
+export const finalPays = pgTable('final_pays', {
+  id: id(),
+  employeeId: employeeRef().unique(),
+  separationDate: day('separation_date').notNull(),
+  status: text('status', { enum: ['draft', 'approved', 'released'] })
+    .notNull()
+    .default('draft'),
+  earnings: jsonb('earnings').$type<FinalPayItem[]>().notNull(),
+  deductions: jsonb('deductions').$type<FinalPayItem[]>().notNull(),
+  clearance: jsonb('clearance').$type<ClearanceItem[]>().notNull(),
+  /** Figures behind the statement (basic earned, taxable YTD, tax due…) for the printout */
+  basis: jsonb('basis').$type<Record<string, string | number>>().notNull(),
+  netPay: money('net_pay').notNull(),
+  approvedBy: text('approved_by'),
+  releasedAt: instant('released_at'),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}).enableRLS()
+
+/* --------------------------------- Shipping (Phase 5) --------------------------------- */
+
+export const vesselTypes = ['roro', 'passenger', 'cargo', 'container', 'tanker', 'bulk', 'tug', 'other'] as const
+
+/** The fleet (checklist #44, #45). */
+export const vessels = pgTable('vessels', {
+  id: id(),
+  name: text('name').notNull().unique(),
+  imoNo: text('imo_no').notNull().default(''),
+  type: text('type', { enum: vesselTypes }).notNull().default('other'),
+  flag: text('flag').notNull().default('Philippines'),
+  grossTonnage: real('gross_tonnage'),
+  homePort: text('home_port').notNull().default(''),
+  /** Crew complement the vessel needs (for manning) */
+  complement: integer('complement'),
+  status: text('status', { enum: ['active', 'drydock', 'laid_up', 'sold'] })
+    .notNull()
+    .default('active'),
+  notes: text('notes').notNull().default(''),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}).enableRLS()
+
+export const disembarkReasons = ['end_of_contract', 'transfer', 'vacation', 'medical', 'emergency', 'termination', 'other'] as const
+
+/**
+ * Embarkation / disembarkation records (checklist #44). One row per stint aboard; no disembark date = still aboard.
+ * The sequence of stints is the crew movement across vessels (#45).
+ */
+export const crewAssignments = pgTable(
+  'crew_assignments',
+  {
+    id: id(),
+    employeeId: employeeRef(),
+    vesselId: uuid('vessel_id')
+      .notNull()
+      .references(() => vessels.id, { onDelete: 'restrict' }),
+    /** Rank / position aboard, e.g. Master, Chief Mate, AB, Oiler */
+    rank: text('rank').notNull(),
+    embarkDate: day('embark_date').notNull(),
+    embarkPort: text('embark_port').notNull().default(''),
+    disembarkDate: day('disembark_date'),
+    disembarkPort: text('disembark_port').notNull().default(''),
+    disembarkReason: text('disembark_reason', { enum: disembarkReasons }),
+    remarks: text('remarks').notNull().default(''),
+    createdById: uuid('created_by_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index('crew_assignments_employee_idx').on(t.employeeId, t.embarkDate), index('crew_assignments_vessel_idx').on(t.vesselId, t.embarkDate)],
+).enableRLS()
+
+export const cadetStages = ['applicant', 'screening', 'accepted', 'onboard', 'completed', 'hired', 'dropped'] as const
+export type CadetStage = (typeof cadetStages)[number]
+
+/**
+ * Cadetship lifecycle (checklist #28): a maritime cadet from application through shipboard training to hiring.
+ * Cadets aren't employees until hired (then `employeeId` links the 201 file).
+ */
+export const cadets = pgTable('cadets', {
+  id: id(),
+  firstName: text('first_name').notNull(),
+  middleName: text('middle_name').notNull().default(''),
+  lastName: text('last_name').notNull(),
+  email: text('email').notNull().default(''),
+  phone: text('phone').notNull().default(''),
+  birthday: day('birthday'),
+  school: text('school').notNull().default(''),
+  /** e.g. BS Marine Transportation (deck), BS Marine Engineering (engine) */
+  course: text('course', { enum: ['bsmt', 'bsmare', 'other'] })
+    .notNull()
+    .default('bsmt'),
+  batch: text('batch').notNull().default(''),
+  stage: text('stage', { enum: cadetStages }).notNull().default('applicant'),
+  stageHistory: jsonb('stage_history')
+    .$type<{ stage: CadetStage; date: string; note: string; by: string }[]>()
+    .notNull()
+    .default(sql`'[]'::jsonb`),
+  vesselId: uuid('vessel_id').references(() => vessels.id, { onDelete: 'set null' }),
+  embarkDate: day('embark_date'),
+  disembarkDate: day('disembark_date'),
+  /** Sea service the school requires (days); 365 for the usual 12-month shipboard training */
+  requiredSeaDays: integer('required_sea_days').notNull().default(365),
+  /** Training record book / onboard evaluation notes */
+  evaluation: text('evaluation').notNull().default(''),
+  employeeId: uuid('employee_id').references((): AnyPgColumn => employees.id, { onDelete: 'set null' }),
+  remarks: text('remarks').notNull().default(''),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}).enableRLS()
+
+/** License expiry alerts already sent (so each threshold notifies once). Checklist #87. */
+export const licenseAlerts = pgTable(
+  'license_alerts',
+  {
+    id: id(),
+    recordId: uuid('record_id')
+      .notNull()
+      .references(() => employeeRecords.id, { onDelete: 'cascade' }),
+    /** The expiry date it was sent for (a renewed license gets new alerts) */
+    expiryDate: day('expiry_date').notNull(),
+    /** 60, 30 or 0 (= expired) days before expiry */
+    threshold: integer('threshold').notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex('license_alerts_uq').on(t.recordId, t.expiryDate, t.threshold)],
+).enableRLS()
+
+/** Payslip emails sent on release (or resent), one row per attempt. The email holds a link, never amounts. */
+export const payslipEmails = pgTable(
+  'payslip_emails',
+  {
+    id: id(),
+    periodId: uuid('period_id')
+      .notNull()
+      .references(() => payrollPeriods.id, { onDelete: 'cascade' }),
+    employeeId: employeeRef(),
+    email: text('email').notNull(),
+    /** not_configured = no SMTP server set, so nothing was sent */
+    status: text('status', { enum: ['sent', 'failed', 'not_configured'] }).notNull(),
+    error: text('error'),
+    sentById: uuid('sent_by_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: createdAt(),
+  },
+  (t) => [index('payslip_emails_period_idx').on(t.periodId, t.createdAt)],
+).enableRLS()
+
 /* -------------------------- Communication & admin -------------------------- */
 
 export const announcements = pgTable(
@@ -332,7 +650,7 @@ export const notifications = pgTable(
   {
     id: id(),
     employeeId: employeeRef(),
-    kind: text('kind', { enum: ['payslip', 'leave', 'announcement', 'request', 'attendance'] }).notNull(),
+    kind: text('kind', { enum: ['payslip', 'leave', 'announcement', 'request', 'attendance', 'license'] }).notNull(),
     title: text('title').notNull(),
     body: text('body').notNull().default(''),
     link: text('link'),
@@ -400,4 +718,80 @@ export const passwordResetRequests = pgTable(
     resolvedById: uuid('resolved_by_id').references(() => users.id, { onDelete: 'set null' }),
   },
   (t) => [index('password_reset_status_idx').on(t.status, t.createdAt)],
+).enableRLS()
+
+/* --------------------------------- Phase 6: platform --------------------------------- */
+
+/**
+ * Biometric devices that push punches to /integrations/biometrics (checklist #84).
+ * Only a SHA-256 hash of the device key is stored; the key itself is shown to HR once.
+ */
+export const biometricDevices = pgTable('biometric_devices', {
+  id: id(),
+  name: text('name').notNull(),
+  location: text('location').notNull().default(''),
+  keyHash: text('key_hash').notNull().unique(),
+  /** First characters of the key, so HR can tell keys apart */
+  keyPrefix: text('key_prefix').notNull(),
+  active: boolean('active').notNull().default(true),
+  lastSeenAt: instant('last_seen_at'),
+  lastBatch: jsonb('last_batch').$type<{ received: number; saved: number; skipped: number; errors: string[] }>(),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}).enableRLS()
+
+export const applicantStages = ['applied', 'screening', 'interview', 'offer', 'hired', 'rejected', 'withdrawn'] as const
+export type ApplicantStage = (typeof applicantStages)[number]
+
+/** Pre-employment requirements (checklist #51) — keys of `applicants.documents` */
+export const preEmploymentDocs = [
+  'resume',
+  'nbi',
+  'medical',
+  'birth_certificate',
+  'diploma',
+  'tor',
+  'sss',
+  'philhealth',
+  'pagibig',
+  'tin',
+  'id_photo',
+  'coe_previous',
+  'bir_2316_previous',
+] as const
+export type PreEmploymentDoc = (typeof preEmploymentDocs)[number]
+export type DocStatus = { received: boolean; date?: string; note?: string }
+
+/** Applicant tracking (checklist #50): job applicants from application to hiring; hiring links the new 201 file. */
+export const applicants = pgTable(
+  'applicants',
+  {
+    id: id(),
+    firstName: text('first_name').notNull(),
+    middleName: text('middle_name').notNull().default(''),
+    lastName: text('last_name').notNull(),
+    email: text('email').notNull().default(''),
+    phone: text('phone').notNull().default(''),
+    position: text('position').notNull(),
+    department: text('department').notNull().default(''),
+    source: text('source').notNull().default(''),
+    expectedSalary: money('expected_salary'),
+    appliedDate: day('applied_date').notNull(),
+    stage: text('stage', { enum: applicantStages }).notNull().default('applied'),
+    stageHistory: jsonb('stage_history')
+      .$type<{ stage: ApplicantStage; date: string; note: string; by: string }[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    interviewAt: instant('interview_at'),
+    rating: integer('rating'),
+    documents: jsonb('documents')
+      .$type<Partial<Record<PreEmploymentDoc, DocStatus>>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    notes: text('notes').notNull().default(''),
+    employeeId: uuid('employee_id').references((): AnyPgColumn => employees.id, { onDelete: 'set null' }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index('applicants_stage_idx').on(t.stage)],
 ).enableRLS()

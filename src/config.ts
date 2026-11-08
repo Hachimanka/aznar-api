@@ -12,12 +12,18 @@ const schema = z.object({
   SEED_PASSWORD: z.string().min(8).default('Aznar@2026'),
   /** Where APAY runs — used to build "forgot password" links */
   APAY_URL: z.string().default('http://localhost:5174'),
+  /** Where AZONE runs — payslip emails link here */
+  AZONE_URL: z.string().default('http://localhost:5173'),
   /** Outgoing email (Gmail app password, Resend, company SMTP…). Unset = reset links are printed to the console in development. */
   SMTP_HOST: z.string().optional(),
+  /** Vercel Cron sends `Authorization: Bearer <CRON_SECRET>`; scheduled jobs refuse calls without it */
+  CRON_SECRET: z.string().min(16).optional(),
   SMTP_PORT: z.coerce.number().default(587),
   SMTP_USER: z.string().optional(),
   SMTP_PASS: z.string().optional(),
   MAIL_FROM: z.string().default('APAY <no-reply@aznar.com>'),
+  /** AI inquiry in AZONE (Claude). Unset = the built-in keyword helper answers instead. */
+  ANTHROPIC_API_KEY: z.string().optional(),
 })
 
 const parsed = schema.safeParse({

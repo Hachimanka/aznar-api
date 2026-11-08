@@ -14,6 +14,10 @@ export type PayrollSettings = {
   roundLateTo: number
   requireTwoStepApproval: boolean
   autoPublishToAzone: boolean
+  /** Email each employee a link to their payslip when a payroll is released */
+  emailPayslips: boolean
+  /** Add the 13th month to the December 16–31 payroll automatically */
+  thirteenthMonthAuto: boolean
   /** Shift start, minutes after midnight (8:00 AM) */
   shiftStartMinutes: number
 }
@@ -38,6 +42,8 @@ export const defaultPayrollSettings: PayrollSettings = {
   roundLateTo: 1,
   requireTwoStepApproval: true,
   autoPublishToAzone: true,
+  emailPayslips: true,
+  thirteenthMonthAuto: true,
   shiftStartMinutes: 8 * 60,
 }
 
@@ -48,10 +54,8 @@ export async function getSetting<T>(key: 'payroll' | 'company', fallback: T, q: 
 
 export const getPayrollSettings = (q?: Exec) => getSetting<PayrollSettings>('payroll', defaultPayrollSettings, q)
 
-export async function getHolidays(q?: Exec) {
-  const company = await getSetting<CompanyInfo | null>('company', null, q)
-  return new Set((company?.holidays ?? []).map((h) => h.date))
-}
+/** The holiday calendar now lives in its own table (services/schedule.ts); re-exported for existing callers. */
+export { getHolidays } from './schedule.js'
 
 export async function saveSetting(key: string, value: unknown) {
   await db().insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } })
@@ -66,7 +70,7 @@ export async function audit(req: Request, action: string, target: string, q: Exe
 /* ------------------------------ Notifications ------------------------------ */
 
 type NotificationInput = {
-  kind: 'payslip' | 'leave' | 'announcement' | 'request' | 'attendance'
+  kind: 'payslip' | 'leave' | 'announcement' | 'request' | 'attendance' | 'license'
   title: string
   body?: string
   link?: string

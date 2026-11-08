@@ -6,7 +6,8 @@ import { z } from 'zod'
 import { db } from '../db/index.js'
 import { auditLog, employees, passwordResetRequests, users } from '../db/schema.js'
 import { HttpError, forbidden, handler, parse } from '../lib/http.js'
-import { roleLabels, staffRoles, type StaffRole } from '../lib/permissions.js'
+import { canUseApay, permissionsOf, roleLabels, staffRoles, type StaffRole } from '../lib/permissions.js'
+import { loadRoleMatrix } from '../services/roles.js'
 import { signToken } from '../middleware/auth.js'
 import { getAvatar } from '../services/core.js'
 import { azoneEmployee } from '../services/serializers.js'
@@ -48,11 +49,20 @@ authRouter.post(
     const touch = () => db().update(users).set({ lastLoginAt: new Date() }).where(eq(users.id, user.id))
 
     if (app === 'apay') {
-      if (!staffRoles.includes(user.role as StaffRole)) throw forbidden('APAY is for the HR department only')
+      await loadRoleMatrix()
+      if (!staffRoles.includes(user.role as StaffRole) || !canUseApay(user.role)) throw forbidden('Your account has no access to APAY. Ask HR to grant it.')
       await touch()
       return {
         token: signToken({ userId: user.id, name: user.name, role: user.role, employeeId: user.employeeId ?? undefined, app }),
-        user: { id: user.id, name: user.name, email: user.email, role: user.role, title: user.title || roleLabels[user.role as StaffRole] },
+        user: {
+          id: user.id,
+          name: user.name,
+          email: user.email,
+          role: user.role,
+          title: user.title || roleLabels[user.role as StaffRole],
+          // What this account may do (the APAY menu and buttons follow it)
+          permissions: permissionsOf(user.role),
+        },
       }
     }
 

@@ -60,8 +60,13 @@ export function azonePayslip(line: Line, period: Period) {
     net: money(line.netPay),
     earnings: [
       { label: 'Basic Pay', amount: money(line.basicPay) },
+      // Shown only when earned, so older payslips look the same
+      ...(Number(line.holidayPay) > 0 ? [{ label: 'Holiday / Rest-day Pay', amount: money(line.holidayPay) }] : []),
+      ...(Number(line.nightDiffPay) > 0 ? [{ label: 'Night Differential', amount: money(line.nightDiffPay) }] : []),
       { label: 'Overtime', amount: money(line.overtimePay) },
       ...line.allowanceItems.map((a) => ({ label: a.label, amount: money(a.amount) })),
+      // 13th month, bonuses, leave conversion and other one-time earnings
+      ...(line.extraItems ?? []).map((x) => ({ label: x.label, amount: money(x.amount) })),
       ...(lessTime > 0 ? [{ label: 'Absences / Late', amount: `-${lessTime.toFixed(2)}` }] : []),
     ],
     deductions: [
@@ -107,6 +112,7 @@ export const azoneRequest = (r: Row<typeof schema.employeeRequests>) => ({
   details: r.details,
   status: r.status,
   filedAt: r.createdAt.toISOString(),
+  data: r.data ?? null,
 })
 
 export const azoneNotification = (n: Row<typeof schema.notifications>) => ({
@@ -156,8 +162,23 @@ export function apayEmployee(e: Employee) {
     taxStatus: e.taxStatus,
     bank: { name: e.bankName, account: mask(e.bankAccount, 4) },
     govIds: { sss: e.sss, philhealth: e.philhealth, pagibig: e.pagibig, tin: e.tin },
+    middleName: e.middleName,
+    payBasis: e.payBasis,
+    level: e.level,
+    shiftId: e.shiftId,
   }
 }
+
+/** One 201-file record (child, education, training, license, medical result, movement…). */
+export const apayEmployeeRecord = (r: Row<typeof schema.employeeRecords>) => ({
+  id: r.id,
+  employeeId: r.employeeId,
+  kind: r.kind,
+  data: r.data,
+  auto: r.auto,
+  createdAt: r.createdAt.toISOString(),
+  updatedAt: r.updatedAt.toISOString(),
+})
 
 export function apayPeriod(p: Period) {
   return {
@@ -186,10 +207,15 @@ export function apayLine(l: Line) {
     department: l.department,
     monthlyBasic: money(l.monthlyBasic),
     basicPay: money(l.basicPay),
+    holidayPay: money(l.holidayPay),
+    nightDiffPay: money(l.nightDiffPay),
     overtimePay: money(l.overtimePay),
     allowances: money(l.allowances),
     absencesDeduction: money(l.absencesDeduction),
     lateDeduction: money(l.lateDeduction),
+    extraEarnings: money(l.extraEarnings),
+    extraItems: (l.extraItems ?? []).map((x) => ({ label: x.label, amount: money(x.amount), kind: x.kind, exempt: x.exempt, days: x.days })),
+    deductionItems: l.deductionItems.map((d) => ({ label: d.label, amount: money(d.amount) })),
     grossPay: money(l.grossPay),
     sss: money(l.sss),
     philhealth: money(l.philhealth),
@@ -212,6 +238,9 @@ export const apayAdjustment = (a: Row<typeof schema.adjustments>, emp: Named) =>
   name: a.name,
   amount: money(a.amount),
   balance: a.balance != null ? money(a.balance) : undefined,
+  loanType: a.loanType ?? undefined,
+  principal: a.principal != null ? money(a.principal) : undefined,
+  startDate: a.startDate ?? undefined,
   active: a.active,
 })
 
@@ -271,6 +300,16 @@ export function apayEmployeeProfile(e: Employee, avatarUrl: string | null) {
     manager: e.manager,
     workSchedule: e.workSchedule,
     emergencyContact: { name: e.emergencyName, relation: e.emergencyRelation, phone: e.emergencyPhone },
+    gender: e.gender,
+    civilStatus: e.civilStatus,
+    permanentAddress: e.permanentAddress,
+    spouseName: e.spouseName,
+    separationDate: e.separationDate ?? undefined,
+    separationReason: e.separationReason,
+    skills: e.skills,
+    privacyConsentAt: e.privacyConsentAt?.toISOString() ?? null,
+    privacyConsentVersion: e.privacyConsentVersion,
+    anonymizedAt: e.anonymizedAt?.toISOString() ?? null,
     avatarUrl,
   }
 }
@@ -293,4 +332,10 @@ export const apayRequest = (
   decidedBy: r.decidedBy ?? undefined,
   filedAt: r.createdAt.toISOString(),
   overtime: ot ? { date: ot.date, hours: ot.hours, kind: ot.kind } : undefined,
+  /** Structured fields of a time filing (null for free-text requests) */
+  data: r.data ?? null,
+  startDate: r.startDate ?? undefined,
+  endDate: r.endDate ?? undefined,
+  /** HR filed it on the employee's behalf */
+  filedByHr: !!r.filedById,
 })

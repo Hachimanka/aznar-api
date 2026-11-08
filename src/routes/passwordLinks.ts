@@ -10,6 +10,7 @@ import { auditLog, passwordResetTokens, users } from '../db/schema.js'
 import { badRequest, handler, parse } from '../lib/http.js'
 import { staffRoles } from '../lib/permissions.js'
 import { sendMail } from '../services/mailer.js'
+import { escapeHtml } from '../lib/html.js'
 
 /**
  * APAY "Forgot password?" by email: a one-time link (30 min) lets HR choose a new password themselves.
@@ -94,7 +95,3 @@ passwordLinksRouter.post(
     res.status(204).end()
   }),
 )
-
-function escapeHtml(s: string) {
-  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
-}

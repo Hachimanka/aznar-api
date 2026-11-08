@@ -6,15 +6,19 @@ import {
   announcements,
   attendance,
   auditLog,
+  employeeRecords,
   employeeRequests,
   employees,
+  holidays as holidays_,
   leaves,
   notifications,
   overtime,
   payrollPeriods,
   settings,
+  shifts,
   users,
 } from '../db/schema.js'
+import { OFFICIAL_HOLIDAYS } from '../lib/holidays.js'
 import { addDays, cutoffFor, eachDay, isWeekend, manilaDate, manilaInstant, manilaMinutes, periodLabel } from '../lib/dates.js'
 import { computePeriod, ensureCurrentPeriod } from '../services/payroll.js'
 import { defaultPayrollSettings, type CompanyInfo } from '../services/core.js'
@@ -82,17 +86,8 @@ const company: CompanyInfo = {
     { label: 'Payroll Concerns', value: 'payroll@aznar.com · local 135' },
     { label: 'IT Support', value: 'it@aznar.com · local 200' },
   ],
-  holidays: [
-    { date: '2026-08-21', name: 'Ninoy Aquino Day', type: 'Special' },
-    { date: '2026-08-31', name: 'National Heroes Day', type: 'Regular' },
-    { date: '2026-11-01', name: "All Saints' Day", type: 'Special' },
-    { date: '2026-11-30', name: 'Bonifacio Day', type: 'Regular' },
-    { date: '2026-12-08', name: 'Feast of the Immaculate Conception', type: 'Special' },
-    { date: '2026-12-24', name: 'Christmas Eve', type: 'Special' },
-    { date: '2026-12-25', name: 'Christmas Day', type: 'Regular' },
-    { date: '2026-12-30', name: 'Rizal Day', type: 'Regular' },
-    { date: '2026-12-31', name: 'Last Day of the Year', type: 'Special' },
-  ],
+  // Holidays live in the holidays table (pre-loaded below); AZONE reads them from there
+  holidays: [],
 }
 
 // APAY is run by HR alone, so HR is the only staff login
@@ -107,17 +102,26 @@ const staff = [
 export async function seedDatabase({ password, today = manilaDate() }: { password: string; today?: string }) {
   const rand = rng(20261002)
   const pick = <T>(arr: readonly T[]) => arr[Math.floor(rand() * arr.length)]
-  const holidays = new Set(company.holidays.map((h) => h.date))
+  const holidays = new Set(OFFICIAL_HOLIDAYS.map((h) => h.date))
   const workday = (d: string) => !isWeekend(d) && !holidays.has(d)
 
   await db().execute(
-    sql`TRUNCATE ${auditLog}, ${notifications}, ${announcements}, ${settings}, ${employeeRequests}, ${overtime}, ${leaves}, ${attendance}, ${adjustments}, payroll_lines, ${payrollPeriods}, ${users}, ${employees} CASCADE`,
+    sql`TRUNCATE ${auditLog}, ${notifications}, ${announcements}, ${settings}, ${employeeRequests}, ${overtime}, ${leaves}, ${attendance}, ${adjustments}, payroll_lines, ${employeeRecords}, ${holidays_}, ${shifts}, ${payrollPeriods}, ${users}, ${employees} CASCADE`,
   )
   await db()
     .insert(settings)
     .values([
       { key: 'payroll', value: defaultPayrollSettings },
       { key: 'company', value: company },
+    ])
+  await db().insert(holidays_).values(OFFICIAL_HOLIDAYS)
+  await db()
+    .insert(shifts)
+    .values([
+      { code: 'DAY', name: 'Day shift', startMinutes: 8 * 60, endMinutes: 17 * 60, breakMinutes: 60, restDays: [0, 6] },
+      { code: 'MID', name: 'Mid shift', startMinutes: 14 * 60, endMinutes: 23 * 60, breakMinutes: 60, restDays: [0, 6] },
+      { code: 'NIGHT', name: 'Night shift', startMinutes: 22 * 60, endMinutes: 7 * 60, breakMinutes: 60, restDays: [0, 6] },
+      { code: 'SIX', name: 'Mon–Sat day shift', startMinutes: 8 * 60, endMinutes: 17 * 60, breakMinutes: 60, restDays: [0] },
     ])
 
   /* Employees & accounts */

@@ -119,13 +119,13 @@ describe('APAY payroll cycle', () => {
         .send(body ?? {}),
   })
 
-  it('is HR-only: other staff accounts can’t sign in, and their old tokens are refused', async () => {
+  it('is HR-only by default: other staff accounts can’t sign in, and their old tokens are refused', async () => {
     const passwordHash = await bcrypt.hash(PASSWORD, 4)
     for (const role of ['payroll_admin', 'finance', 'management'] as const) {
       const [u] = await db().insert(users).values({ email: `${role}@aznar.com`, passwordHash, name: role, role }).returning()
       const res = await request(app).post('/auth/login').send({ email: u.email, password: PASSWORD, app: 'apay' })
       expect(res.status).toBe(403)
-      expect(res.body.message).toBe('APAY is for the HR department only')
+      expect(res.body.message).toBe('Your account has no access to APAY. Ask HR to grant it.')
       const oldToken = signToken({ userId: u.id, name: u.name, role, app: 'apay' })
       expect((await as(oldToken).get('/apay/periods')).status).toBe(403)
     }
@@ -178,6 +178,7 @@ describe('APAY payroll cycle', () => {
     expect(day.period.status).toBe('draft')
     expect(day.shift).toEqual({ timeIn: '08:00', breakOut: '12:00', breakIn: '13:00', timeOut: '17:00' })
     const [a, b] = day.rows
+    const offDay = day.holiday || [0, 6].includes(new Date(`${today}T00:00:00Z`).getUTCDay())
     const rec = (employeeId: string, t: [string | null, string | null, string | null, string | null]) => ({
       employeeId,
       date: today,
@@ -195,8 +196,9 @@ describe('APAY payroll cycle', () => {
     expect(after.find((r: { employeeId: string }) => r.employeeId === a.employeeId)).toMatchObject({
       timeIn: '08:30',
       timeOut: '17:30',
-      status: 'late',
-      lateMinutes: 30,
+      // Lates only count on workdays (the test may run on a weekend or holiday)
+      status: offDay ? 'present' : 'late',
+      lateMinutes: offDay ? 0 : 30,
       hoursWorked: 8,
       source: 'manual',
     })

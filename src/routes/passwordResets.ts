@@ -5,7 +5,8 @@ import { and, asc, eq } from 'drizzle-orm'
 import { db } from '../db/index.js'
 import { employees, passwordResetRequests, users } from '../db/schema.js'
 import { forbidden, handler, notFound, uuid } from '../lib/http.js'
-import { staffRoles, type StaffRole } from '../lib/permissions.js'
+import { can, staffRoles, type StaffRole } from '../lib/permissions.js'
+import { loadRoleMatrix } from '../services/roles.js'
 import { auth, requireAuth, requirePermission } from '../middleware/auth.js'
 import { audit } from '../services/core.js'
 
@@ -17,7 +18,11 @@ import { audit } from '../services/core.js'
 export const passwordResetsRouter = Router()
 passwordResetsRouter.use(
   requireAuth('apay'),
-  (req, _res, next) => (staffRoles.includes(auth(req).role as StaffRole) ? next() : next(forbidden())),
+  (req, _res, next) => {
+    loadRoleMatrix()
+      .then(() => (staffRoles.includes(auth(req).role as StaffRole) && can(auth(req).role, 'employees.manage') ? next() : next(forbidden())))
+      .catch(next)
+  },
   requirePermission('employees.manage'),
 )
 
