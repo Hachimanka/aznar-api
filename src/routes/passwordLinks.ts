@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { Router } from 'express'
 import bcrypt from 'bcryptjs'
-import { rateLimit } from 'express-rate-limit'
+import { rateLimit } from '../lib/rateLimit.js'
 import { and, eq, gt, inArray, isNull } from 'drizzle-orm'
 import { z } from 'zod'
 import { config } from '../config.js'

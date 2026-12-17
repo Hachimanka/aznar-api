@@ -30,7 +30,7 @@ import { leaveBalances } from '../services/leaveBalances.js'
 import { getAvatar, getHolidays, getSetting, type CompanyInfo } from '../services/core.js'
 import { getGeofence, getPrivacy, personalDataExport, tagLocation } from '../services/platform.js'
 import { answerInquiry, inquiryAiEnabled } from '../services/inquiry.js'
-import rateLimit from 'express-rate-limit'
+import { rateLimit } from '../lib/rateLimit.js'
 import { azoneAnnouncement, azoneDay, azoneEmployee, azoneLeave, azoneNotification, azonePayslip, azoneRequest } from '../services/serializers.js'
 
 /** Employee self-service. Every route acts only on the signed-in employee's own data. */

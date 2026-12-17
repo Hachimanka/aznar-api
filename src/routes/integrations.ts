@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import rateLimit from 'express-rate-limit'
+import { rateLimit } from '../lib/rateLimit.js'
 import { z } from 'zod'
 import { HttpError, handler, parse } from '../lib/http.js'
 import { deviceForKey, ingestPunches } from '../services/platform.js'
