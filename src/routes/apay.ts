@@ -4,7 +4,7 @@ import { and, asc, desc, eq, gte, inArray, lte, ne, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { config } from '../config.js'
 import { db, type Exec, type Tx } from '../db/index.js'
-import { adjustments, announcements, attendance, attendanceOverrides, auditLog, employeeAvatars, employeeRecordKinds, employeeRecords, employeeRequests, employees, holidays, leaves, overtime, payrollLines, payrollPeriods, shifts, users } from '../db/schema.js'
+import { adjustments, announcementComments, announcements, attendance, attendanceOverrides, auditLog, employeeAvatars, employeeRecordKinds, employeeRecords, employeeRequests, employees, holidays, leaves, overtime, payrollLines, payrollPeriods, shifts, users } from '../db/schema.js'
 import { OFFICIAL_HOLIDAYS } from '../lib/holidays.js'
 import { movementFor, recordLabels, recordSchemas } from '../services/employeeRecords.js'
 import { applyFiling, assertDatesOpen, assertEmployed, filingTitles, isFilingKind, parseFiling } from '../services/filings.js'
@@ -883,17 +883,127 @@ apayRouter.post(
 
 /* -------------------------------- Announcements -------------------------------- */
 
-const announcementSchema = z.object({
-  category: z.enum(['HR', 'General', 'Policy', 'Event']),
-  title: z.string().trim().min(4).max(140),
-  body: z.string().trim().min(10).max(5000),
-  status: z.enum(['published', 'draft']),
-  audience: z.string().trim().min(2).max(100),
-})
+const announcementImageUrl = z
+  .string()
+  .max(1_600_000, 'Image is too large (keep under 1.2 MB)')
+  .refine(
+    (v) => v === '' || /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(v) || /^https?:\/\/.+/i.test(v),
+    'Image must be a valid JPG, PNG, WebP, or image URL',
+  )
+
+const announcementSchema = z
+  .object({
+    category: z.enum(['HR', 'General', 'Policy', 'Event']),
+    title: z.string().trim().min(4).max(140),
+    body: z.string().trim().max(5000).default(''),
+    status: z.enum(['published', 'draft']),
+    audience: z.string().trim().min(2).max(100),
+    displayUntil: z
+      .union([z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format'), z.literal(''), z.null()])
+      .optional(),
+    imageUrl: z.union([announcementImageUrl, z.null()]).optional(),
+    imageMode: z.enum(['background', 'poster']).default('background'),
+  })
+  .superRefine((v, ctx) => {
+    const hasImage = Boolean(v.imageUrl)
+    if (v.imageMode === 'poster' && !hasImage) {
+      ctx.addIssue({ code: 'custom', path: ['imageUrl'], message: 'Upload an image when using Display Image mode' })
+    }
+    if (!(v.imageMode === 'poster' && hasImage) && v.body.length < 10) {
+      ctx.addIssue({ code: 'custom', path: ['body'], message: 'Write a message (at least 10 characters)' })
+    }
+  })
+
+async function announcementCommentCounts(ids: string[]) {
+  const map = new Map<string, number>()
+  if (!ids.length) return map
+  const rows = await db()
+    .select({ announcementId: announcementComments.announcementId, n: sql<number>`count(*)::int` })
+    .from(announcementComments)
+    .where(inArray(announcementComments.announcementId, ids))
+    .groupBy(announcementComments.announcementId)
+  for (const r of rows) map.set(r.announcementId, r.n)
+  return map
+}
 
 apayRouter.get(
   '/announcements',
-  handler(async () => (await db().select().from(announcements).orderBy(desc(announcements.publishedAt)).limit(100)).map(apayAnnouncement)),
+  handler(async () => {
+    const list = await db().select().from(announcements).orderBy(desc(announcements.publishedAt)).limit(100)
+    const counts = await announcementCommentCounts(list.map((a) => a.id))
+    return list.map((a) => apayAnnouncement(a, counts.get(a.id) ?? 0))
+  }),
+)
+
+apayRouter.get(
+  '/announcements/:id/comments',
+  handler(async (req) => {
+    const annId = uuid(req.params.id, 'Announcement')
+    const [a] = await db().select({ id: announcements.id }).from(announcements).where(eq(announcements.id, annId))
+    if (!a) throw notFound('Announcement')
+    const rows = await db()
+      .select()
+      .from(announcementComments)
+      .where(eq(announcementComments.announcementId, annId))
+      .orderBy(asc(announcementComments.createdAt))
+      .limit(200)
+    return rows.map((r) => ({
+      id: r.id,
+      announcementId: r.announcementId,
+      authorName: r.authorName,
+      authorTitle: r.authorTitle,
+      body: r.body,
+      createdAt: r.createdAt.toISOString(),
+    }))
+  }),
+)
+
+apayRouter.post(
+  '/announcements/:id/comments',
+  requireAny('announcements.manage', 'payroll.process'),
+  handler(async (req, res) => {
+    const annId = uuid(req.params.id, 'Announcement')
+    const [a] = await db().select({ id: announcements.id }).from(announcements).where(eq(announcements.id, annId))
+    if (!a) throw notFound('Announcement')
+    const { body } = parse(z.object({ body: z.string().trim().min(1).max(1000) }), req.body)
+    const meUser = auth(req)
+    const [created] = await db()
+      .insert(announcementComments)
+      .values({
+        announcementId: annId,
+        userId: meUser.userId,
+        employeeId: meUser.employeeId ?? null,
+        authorName: meUser.name,
+        authorTitle: 'HR',
+        body,
+      })
+      .returning()
+    res.status(201)
+    return {
+      id: created.id,
+      announcementId: created.announcementId,
+      authorName: created.authorName,
+      authorTitle: created.authorTitle,
+      body: created.body,
+      createdAt: created.createdAt.toISOString(),
+    }
+  }),
+)
+
+apayRouter.delete(
+  '/announcements/:id/comments/:commentId',
+  requireAny('announcements.manage', 'payroll.process'),
+  handler(async (req, res) => {
+    const annId = uuid(req.params.id, 'Announcement')
+    const commentId = uuid(req.params.commentId, 'Comment')
+    const [removed] = await db()
+      .delete(announcementComments)
+      .where(and(eq(announcementComments.id, commentId), eq(announcementComments.announcementId, annId)))
+      .returning()
+    if (!removed) throw notFound('Comment')
+    await audit(req, 'Deleted announcement comment', removed.authorName)
+    res.status(204).end()
+  }),
 )
 
 async function saveAnnouncement(req: Request, id?: string) {
@@ -901,7 +1011,14 @@ async function saveAnnouncement(req: Request, id?: string) {
   const [existing] = id ? await db().select().from(announcements).where(eq(announcements.id, id)) : []
   if (id && !existing) throw notFound('Announcement')
   const publishing = input.status === 'published' && existing?.status !== 'published'
-  const values = { ...input, ...(publishing ? { publishedAt: new Date() } : {}) }
+  const imageUrl = input.imageUrl ? input.imageUrl : null
+  const values = {
+    ...input,
+    displayUntil: input.displayUntil ? input.displayUntil : null,
+    imageUrl,
+    imageMode: imageUrl ? input.imageMode : 'background',
+    ...(publishing ? { publishedAt: new Date() } : {}),
+  }
 
   const [doc] = existing
     ? await db().update(announcements).set(values).where(eq(announcements.id, existing.id)).returning()
@@ -938,6 +1055,18 @@ apayRouter.put(
   '/announcements/:id',
   requireAny('announcements.manage', 'payroll.process'),
   handler((req) => saveAnnouncement(req, uuid(req.params.id, 'Announcement'))),
+)
+
+apayRouter.delete(
+  '/announcements/:id',
+  requireAny('announcements.manage', 'payroll.process'),
+  handler(async (req, res) => {
+    const id = uuid(req.params.id, 'Announcement')
+    const [removed] = await db().delete(announcements).where(eq(announcements.id, id)).returning()
+    if (!removed) throw notFound('Announcement')
+    await audit(req, 'Deleted announcement', removed.title)
+    res.status(204).end()
+  }),
 )
 
 /* --------------------------------- Settings --------------------------------- */

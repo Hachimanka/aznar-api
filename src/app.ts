@@ -26,8 +26,9 @@ export function createApp() {
       maxAge: 600,
     }),
   )
-  // Device pushes can carry a day's punches for the whole company
+  // Device pushes can carry a day's punches for the whole company; announcements can carry a compressed poster/background image
   app.use('/integrations', express.json({ limit: '1mb' }))
+  app.use('/apay/announcements', express.json({ limit: '2mb' }))
   app.use(express.json({ limit: '100kb' }))
 
   app.get('/health', (_req, res) => {

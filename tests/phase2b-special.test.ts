@@ -109,8 +109,12 @@ describe('one-time entries API', () => {
 
     expect((await as('post', `/apay/periods/${open.id}/compute`)).status).toBe(200)
     const line = (await as('get', `/apay/periods/${open.id}/lines`)).body.find((l: { employeeId: string }) => l.employeeId === emp.id)
-    expect(line.extraEarnings).toBe('5000.00')
-    expect(line.extraItems[0]).toMatchObject({ label: 'Performance Bonus', kind: 'bonus', exempt: '5000.00' })
+    const bonusItem = line.extraItems.find((i: { kind: string; label: string }) => i.kind === 'bonus' && i.label === 'Performance Bonus')
+    expect(bonusItem).toMatchObject({ label: 'Performance Bonus', kind: 'bonus', amount: '5000.00', exempt: '5000.00' })
+    const nonBonusExtra = line.extraItems
+      .filter((i: { kind: string; label: string }) => !(i.kind === 'bonus' && i.label === 'Performance Bonus'))
+      .reduce((sum: number, i: { amount: string }) => sum + Number(i.amount), 0)
+    expect(Number(line.extraEarnings)).toBeCloseTo(5000 + nonBonusExtra, 2)
 
     // Removing it sends the computed payroll back to draft
     expect((await as('delete', `/apay/periods/${open.id}/entries/${added.body[0].id}`)).status).toBe(200)

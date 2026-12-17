@@ -216,6 +216,12 @@ describe('data privacy (#86)', () => {
     expect(exp.body.subject.employeeNo).toBe(e.employeeNo)
     expect(JSON.stringify(exp.body)).not.toContain('passwordHash')
 
+    // The employee can download their own copy from AZONE (right of access)
+    const own = await as(emp, 'get', '/azone/privacy/export')
+    expect(own.status).toBe(200)
+    expect(own.body.subject.employeeNo).toBe(e.employeeNo)
+    expect(JSON.stringify(own.body)).not.toContain('passwordHash')
+
     // Separated 2 years ago: still within the 5-year retention
     await db().update(employees).set({ status: 'resigned', separationDate: addDays(manilaDate(), -730) }).where(eq(employees.id, e.id))
     expect((await as(hr, 'post', `/apay/employees/${e.id}/anonymize`, { confirm: e.employeeNo })).status).toBe(409)

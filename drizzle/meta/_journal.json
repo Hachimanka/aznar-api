@@ -92,6 +92,27 @@
       "when": 1794039094307,
       "tag": "0012_phase6_platform",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797402982852,
+      "tag": "0013_announcement_display_until",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1797404030171,
+      "tag": "0014_announcement_image",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1797404657203,
+      "tag": "0015_announcement_comments",
+      "breakpoints": true
     }
   ]
 }

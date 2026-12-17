@@ -638,11 +638,34 @@ export const announcements = pgTable(
       .default('draft'),
     audience: text('audience').notNull().default('all'),
     pinned: boolean('pinned').notNull().default(false),
+    /** Optional last day (YYYY-MM-DD, Manila) this announcement displays on AZONE; null = no expiry */
+    displayUntil: day('display_until'),
+    /** Optional uploaded background or poster image (data URL or HTTPS URL) */
+    imageUrl: text('image_url'),
+    /** 'background' = photo behind title & text; 'poster' = display image cleanly without text overlay */
+    imageMode: text('image_mode', { enum: ['background', 'poster'] }).notNull().default('background'),
     publishedAt: instant('published_at').notNull().defaultNow(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
   (t) => [index('announcements_status_idx').on(t.status, t.publishedAt)],
+).enableRLS()
+
+export const announcementComments = pgTable(
+  'announcement_comments',
+  {
+    id: id(),
+    announcementId: uuid('announcement_id')
+      .notNull()
+      .references(() => announcements.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+    employeeId: uuid('employee_id').references(() => employees.id, { onDelete: 'set null' }),
+    authorName: text('author_name').notNull(),
+    authorTitle: text('author_title').notNull().default(''),
+    body: text('body').notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [index('announcement_comments_ann_idx').on(t.announcementId, t.createdAt)],
 ).enableRLS()
 
 export const notifications = pgTable(

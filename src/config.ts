@@ -26,20 +26,45 @@ const schema = z.object({
   ANTHROPIC_API_KEY: z.string().optional(),
 })
 
-const parsed = schema.safeParse({
-  ...process.env,
-  // Tests and local in-memory dev may run without a .env file
-  JWT_SECRET: process.env.JWT_SECRET ?? (process.env.NODE_ENV === 'production' ? undefined : 'dev-only-secret-not-for-production-use-0000'),
-})
+function parseEnv(raw: Record<string, string | undefined>, allowDevFallback: boolean) {
+  const isProd = raw.NODE_ENV === 'production'
+  const parsed = schema.safeParse({
+    ...raw,
+    // Tests, local in-memory dev, and Cloudflare Workers module-init (before fetch injects secrets)
+    // may not have JWT_SECRET yet; applyRuntimeEnv() enforces real secrets on production requests.
+    JWT_SECRET: raw.JWT_SECRET ?? (!isProd || allowDevFallback ? 'dev-only-secret-not-for-production-use-0000' : undefined),
+  })
 
-if (!parsed.success) {
-  console.error('Invalid environment configuration:', z.prettifyError(parsed.error))
-  throw new Error('Invalid environment configuration')
+  if (!parsed.success) {
+    console.error('Invalid environment configuration:', z.prettifyError(parsed.error))
+    throw new Error('Invalid environment configuration')
+  }
+
+  return {
+    ...parsed.data,
+    corsOrigins: parsed.data.CORS_ORIGINS.split(',')
+      .map((o) => o.trim())
+      .filter(Boolean),
+  }
 }
 
-export const config = {
-  ...parsed.data,
-  corsOrigins: parsed.data.CORS_ORIGINS.split(',')
-    .map((o) => o.trim())
-    .filter(Boolean),
+export type AppConfig = ReturnType<typeof parseEnv>
+
+// On Cloudflare Workers, bindings/secrets may arrive on the fetch(req, env) handler rather than at top-level import.
+const isWorkersRuntime = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers'
+export const config: AppConfig = parseEnv(process.env, isWorkersRuntime)
+
+/**
+ * Sync Cloudflare Worker `env` bindings/secrets into `process.env` and `config` in place
+ * before handling a request or cron trigger.
+ */
+export function applyRuntimeEnv(env: Record<string, unknown>) {
+  const merged: Record<string, string | undefined> = { ...process.env }
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v === 'string') {
+      merged[k] = v
+      process.env[k] = v
+    }
+  }
+  Object.assign(config, parseEnv(merged, false))
 }

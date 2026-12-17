@@ -80,8 +80,8 @@ export function azonePayslip(line: Line, period: Period) {
   }
 }
 
-export function azoneAnnouncement(a: Row<typeof schema.announcements>) {
-  const firstParagraph = a.body.split('\n')[0]
+export function azoneAnnouncement(a: Row<typeof schema.announcements>, commentCount = 0) {
+  const firstParagraph = a.body.split('\n')[0] ?? ''
   return {
     id: a.id,
     category: a.category,
@@ -89,6 +89,10 @@ export function azoneAnnouncement(a: Row<typeof schema.announcements>) {
     excerpt: firstParagraph.length > 160 ? `${firstParagraph.slice(0, 157)}…` : firstParagraph,
     body: a.body,
     publishedAt: a.publishedAt.toISOString(),
+    displayUntil: a.displayUntil ?? null,
+    imageUrl: a.imageUrl ?? null,
+    imageMode: a.imageMode,
+    commentCount,
     author: a.author,
     pinned: a.pinned,
   }
@@ -271,13 +275,17 @@ export const apayLeave = (l: Row<typeof schema.leaves>, emp: Named) => ({
   status: l.status,
 })
 
-export const apayAnnouncement = (a: Row<typeof schema.announcements>) => ({
+export const apayAnnouncement = (a: Row<typeof schema.announcements>, commentCount = 0) => ({
   id: a.id,
   category: a.category,
   title: a.title,
   body: a.body,
   author: a.author,
   publishedAt: a.publishedAt.toISOString(),
+  displayUntil: a.displayUntil ?? null,
+  imageUrl: a.imageUrl ?? null,
+  imageMode: a.imageMode,
+  commentCount,
   status: a.status,
   audience: a.audience,
 })

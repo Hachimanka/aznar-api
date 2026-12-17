@@ -1,7 +1,7 @@
 import { Decimal } from 'decimal.js'
 import { and, eq, gte, inArray, lte } from 'drizzle-orm'
 import { db } from '../db/index.js'
-import { adjustments, cadets, crewAssignments, employees, leaves, overtime, payrollLines, payrollPeriods, vessels, type LineItem } from '../db/schema.js'
+import { adjustments, cadets, crewAssignments, employeeAvatars, employees, leaves, overtime, payrollLines, payrollPeriods, vessels, type LineItem } from '../db/schema.js'
 import { currentCrew, licenses, stintDays } from './shipping.js'
 import { addDays, manilaDate } from '../lib/dates.js'
 import { badRequest } from '../lib/http.js'
@@ -99,20 +99,32 @@ async function demographics(): Promise<Report> {
 }
 
 async function orgChart(): Promise<Report> {
-  const staff = (await db().select().from(employees)).filter((e) => e.status !== 'resigned')
-  const byName = new Map(staff.map((e) => [fullName(e).toLowerCase(), e]))
+  const joined = await db()
+    .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
+    .from(employees)
+    .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
+  const staff = joined.filter(({ e }) => e.status !== 'resigned')
+  const byName = new Map(staff.map(({ e }) => [fullName(e).toLowerCase(), e]))
   const rows = staff
-    .map((e) => {
-      const boss = e.manager ? byName.get(e.manager.trim().toLowerCase()) : undefined
+    .map(({ e, avatarAt }) => {
+      const matched = e.manager ? byName.get(e.manager.trim().toLowerCase()) : undefined
+      const isSelf = matched?.id === e.id
+      const boss = isSelf ? undefined : matched
       return {
         id: e.id,
+        employeeNo: e.employeeNo,
         name: fullName(e),
         position: e.position,
         department: e.department,
         level: e.level,
-        manager: boss ? fullName(boss) : e.manager || '',
+        status: e.status,
+        employmentType: e.employmentType,
+        email: e.email,
+        phone: e.phone,
+        avatarVersion: avatarAt ? avatarAt.toISOString() : null,
+        manager: boss ? fullName(boss) : isSelf ? '' : e.manager || '',
         managerId: boss?.id ?? null,
-        reports: staff.filter((x) => x.manager && x.manager.trim().toLowerCase() === fullName(e).toLowerCase()).length,
+        reports: staff.filter(({ e: x }) => x.id !== e.id && x.manager && x.manager.trim().toLowerCase() === fullName(e).toLowerCase()).length,
       }
     })
     .sort((a, b) => a.department.localeCompare(b.department) || b.reports - a.reports || a.name.localeCompare(b.name))
@@ -143,12 +155,23 @@ async function attrition(p: ReportParams): Promise<Report> {
     const end = addDays(m === 12 ? `${Number(p.year) + 1}-01-01` : `${p.year}-${String(m + 1).padStart(2, '0')}-01`, -1)
     if (start > manilaDate()) break
     const startCount = staff.filter((e) => employedOn(e, start)).length
-    const hires = staff.filter((e) => e.hireDate >= start && e.hireDate <= end).length
-    const seps = staff.filter((e) => e.separationDate && e.separationDate >= start && e.separationDate <= end).length
+    const hired = staff.filter((e) => e.hireDate >= start && e.hireDate <= end)
+    const separated = staff.filter((e) => e.separationDate && e.separationDate >= start && e.separationDate <= end)
+    const hires = hired.length
+    const seps = separated.length
     const endCount = staff.filter((e) => employedOn(e, end) && !(e.separationDate && e.separationDate <= end)).length
     hiresTotal += hires
     sepTotal += seps
-    rows.push({ month: `${p.year}-${mm}`, start: startCount, hires, separations: seps, end: endCount, rate: pct(seps, (startCount + endCount) / 2) })
+    rows.push({
+      month: `${p.year}-${mm}`,
+      start: startCount,
+      hires,
+      separations: seps,
+      end: endCount,
+      rate: pct(seps, (startCount + endCount) / 2),
+      hiredNames: hired.map(fullName).join(', '),
+      separatedNames: separated.map(fullName).join(', '),
+    })
   }
   const avg = rows.length ? rows.reduce((s, r) => s + (Number(r.start) + Number(r.end)) / 2, 0) / rows.length : 0
   return {
@@ -171,7 +194,10 @@ async function attrition(p: ReportParams): Promise<Report> {
 
 async function employeeProfile(): Promise<Report> {
   const asOf = manilaDate()
-  const staff = await db().select().from(employees)
+  const joined = await db()
+    .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
+    .from(employees)
+    .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
   return {
     key: 'employee-profile',
     title: 'Employee profile',
@@ -199,8 +225,11 @@ async function employeeProfile(): Promise<Report> {
       { key: 'philhealth', label: 'PhilHealth' },
       { key: 'pagibig', label: 'Pag-IBIG' },
     ],
-    rows: staff
-      .map((e) => ({
+    rows: joined
+      .map(({ e, avatarAt }) => ({
+        id: e.id,
+        displayName: fullName(e),
+        avatarVersion: avatarAt ? avatarAt.toISOString() : null,
         employeeNo: e.employeeNo,
         name: `${e.lastName}, ${e.firstName}${e.middleName ? ` ${e.middleName}` : ''}`,
         gender: e.gender,
@@ -229,13 +258,29 @@ async function employeeProfile(): Promise<Report> {
 
 async function tenure(): Promise<Report> {
   const asOf = manilaDate()
-  const staff = (await db().select().from(employees)).filter((e) => e.status !== 'resigned')
+  const joined = await db()
+    .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
+    .from(employees)
+    .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
+  const staff = joined.filter(({ e }) => e.status !== 'resigned')
   const rows = staff
-    .map((e) => {
+    .map(({ e, avatarAt }) => {
       const years = tenureYears(e.hireDate, asOf)
-      return { name: fullName(e), department: e.department, position: e.position, hireDate: e.hireDate, years, band: tenureBand(years) }
+      return {
+        id: e.id,
+        employeeNo: e.employeeNo,
+        avatarVersion: avatarAt ? avatarAt.toISOString() : null,
+        employmentType: e.employmentType,
+        status: e.status,
+        name: fullName(e),
+        department: e.department,
+        position: e.position,
+        hireDate: e.hireDate,
+        years,
+        band: tenureBand(years),
+      }
     })
-    .sort((a, b) => b.years - a.years)
+    .sort((a, b) => b.years - a.years || a.name.localeCompare(b.name))
   const avg = rows.length ? Math.round((rows.reduce((s, r) => s + r.years, 0) / rows.length) * 10) / 10 : 0
   const bands = ['Under 1 year', '1–2 years', '3–4 years', '5–9 years', '10+ years'].map((b) => `${b}: ${rows.filter((r) => r.band === b).length}`)
   return {
@@ -418,20 +463,27 @@ async function leaveMonitoring(p: ReportParams): Promise<Report> {
 /* --------------------------------- Government --------------------------------- */
 
 async function bir2316(p: ReportParams): Promise<Report> {
-  const staff = await db().select().from(employees)
+  const joined = await db()
+    .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
+    .from(employees)
+    .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
   const ytd = await yearToDate(
-    staff.map((e) => e.id),
+    joined.map(({ e }) => e.id),
     p.year,
     { onlyReleased: true },
   )
-  const rows = staff
-    .map((e) => {
+  const rows = joined
+    .map(({ e, avatarAt }) => {
       const t = ytd.get(e.id)!
       const contributions = new Decimal(t.sss).plus(t.philhealth).plus(t.pagibig)
       const taxDue = annualIncomeTax(t.taxableIncome)
       return {
         employeeId: e.id,
         employeeNo: e.employeeNo,
+        displayName: fullName(e),
+        department: e.department,
+        position: e.position,
+        avatarVersion: avatarAt ? avatarAt.toISOString() : null,
         name: `${e.lastName}, ${e.firstName}${e.middleName ? ` ${e.middleName}` : ''}`,
         tin: e.tin,
         address: e.address,
@@ -504,17 +556,27 @@ export const sssEc = (msc: Decimal.Value) => (new Decimal(msc).lt(15000) ? '10.0
 
 async function remittance(kind: 'sss' | 'philhealth' | 'pagibig', p: ReportParams): Promise<Report> {
   const lines = await monthLines(p.month)
-  const staff = await db().select().from(employees)
+  const joined = await db()
+    .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
+    .from(employees)
+    .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
+  const byId = new Map(joined.map((row) => [row.e.id, row]))
   const loans = kind === 'philhealth' ? new Map<string, Decimal>() : await loanPaid(lines, kind)
   const ids = [...new Set(lines.map((l) => l.employeeId))]
   const rows = ids
     .map((id) => {
-      const e = staff.find((x) => x.id === id)!
+      const found = byId.get(id)!
+      const e = found.e
       const mine = lines.filter((l) => l.employeeId === id)
       const s = (k: 'sss' | 'philhealth' | 'pagibig' | 'employerSss' | 'employerPhilhealth' | 'employerPagibig') => mine.reduce((t, l) => t.plus(l[k]), new Decimal(0))
       const ee = s(kind)
       const er = s(kind === 'sss' ? 'employerSss' : kind === 'philhealth' ? 'employerPhilhealth' : 'employerPagibig')
       const base = {
+        employeeId: e.id,
+        employeeNo: e.employeeNo,
+        displayName: fullName(e),
+        department: e.department,
+        avatarVersion: found.avatarAt ? found.avatarAt.toISOString() : null,
         idNo: e[kind],
         name: `${e.lastName}, ${e.firstName}${e.middleName ? ` ${e.middleName}` : ''}`,
         ee: money(ee),
@@ -559,7 +621,13 @@ async function remittance(kind: 'sss' | 'philhealth' | 'pagibig', p: ReportParam
 
 async function periodLines(p: ReportParams) {
   return db()
-    .select({ l: payrollLines, label: payrollPeriods.label, endDate: payrollPeriods.endDate })
+    .select({
+      l: payrollLines,
+      periodId: payrollPeriods.id,
+      status: payrollPeriods.status,
+      label: payrollPeriods.label,
+      endDate: payrollPeriods.endDate,
+    })
     .from(payrollLines)
     .innerJoin(payrollPeriods, eq(payrollPeriods.id, payrollLines.periodId))
     .where(and(gte(payrollPeriods.endDate, p.from), lte(payrollPeriods.endDate, p.to), inArray(payrollPeriods.status, ['review', 'approved', 'released'])))
@@ -613,9 +681,21 @@ async function costCenter(p: ReportParams): Promise<Report> {
 
 async function payrollCost(p: ReportParams): Promise<Report> {
   const rows = await periodLines(p)
-  const periods = new Map<string, { label: string; heads: number; gross: Decimal; er: Decimal; net: Decimal; extra: Decimal }>()
-  for (const { l, label, endDate } of rows) {
-    const x = periods.get(endDate) ?? { label, heads: 0, gross: new Decimal(0), er: new Decimal(0), net: new Decimal(0), extra: new Decimal(0) }
+  const periods = new Map<
+    string,
+    { periodId: string; status: string; label: string; heads: number; gross: Decimal; er: Decimal; net: Decimal; extra: Decimal }
+  >()
+  for (const { l, periodId, status, label, endDate } of rows) {
+    const x = periods.get(endDate) ?? {
+      periodId,
+      status,
+      label,
+      heads: 0,
+      gross: new Decimal(0),
+      er: new Decimal(0),
+      net: new Decimal(0),
+      extra: new Decimal(0),
+    }
     x.heads++
     x.gross = x.gross.plus(l.grossPay)
     x.er = x.er.plus(employerCost(l))
@@ -625,7 +705,17 @@ async function payrollCost(p: ReportParams): Promise<Report> {
   }
   const out = [...periods]
     .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([, x]) => ({ period: x.label, employees: x.heads, gross: money(x.gross), extra: money(x.extra), employer: money(x.er), cost: money(x.gross.plus(x.er)), net: money(x.net) }))
+    .map(([, x]) => ({
+      periodId: x.periodId,
+      status: x.status,
+      period: x.label,
+      employees: x.heads,
+      gross: money(x.gross),
+      extra: money(x.extra),
+      employer: money(x.er),
+      cost: money(x.gross.plus(x.er)),
+      net: money(x.net),
+    }))
   return {
     key: 'payroll-cost',
     title: 'Payroll cost',
@@ -645,14 +735,18 @@ async function payrollCost(p: ReportParams): Promise<Report> {
 }
 
 async function overtimeCost(p: ReportParams): Promise<Report> {
-  const [rows, ot, staff] = await Promise.all([
+  const [rows, ot, joined] = await Promise.all([
     periodLines(p),
     db()
       .select()
       .from(overtime)
       .where(and(eq(overtime.status, 'approved'), gte(overtime.date, p.from), lte(overtime.date, p.to))),
-    db().select().from(employees),
+    db()
+      .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
+      .from(employees)
+      .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id)),
   ])
+  const staffById = new Map(joined.map((row) => [row.e.id, row]))
   const byEmp = new Map<string, { pay: Decimal; holiday: Decimal; night: Decimal }>()
   for (const { l } of rows) {
     const x = byEmp.get(l.employeeId) ?? { pay: new Decimal(0), holiday: new Decimal(0), night: new Decimal(0) }
@@ -663,8 +757,13 @@ async function overtimeCost(p: ReportParams): Promise<Report> {
   }
   const out = [...byEmp]
     .map(([id, x]) => {
-      const e = staff.find((s) => s.id === id)
+      const found = staffById.get(id)
+      const e = found?.e
       return {
+        employeeId: id,
+        employeeNo: e?.employeeNo ?? '',
+        position: e?.position ?? '',
+        avatarVersion: found?.avatarAt ? found.avatarAt.toISOString() : null,
         name: e ? fullName(e) : 'Unknown',
         department: e?.department ?? '',
         hours: Math.round(ot.filter((o) => o.employeeId === id).reduce((s, o) => s + o.hours, 0) * 10) / 10,

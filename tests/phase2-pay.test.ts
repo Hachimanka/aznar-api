@@ -217,7 +217,8 @@ describe('payroll uses the calendar, shifts and night hours', () => {
     expect(line.holidayPay).toBe(hourly.times(8).toFixed(2))
     // 7 night hours × 10% of hourly
     expect(line.nightDiffPay).toBe(hourly.times(7).times('0.10').toDecimalPlaces(2).toFixed(2))
-    // Gross adds them in (the test wiped this employee's other punches, so past workdays count as absences)
+    // Gross adds them in (the test wiped this employee's other punches, so past workdays count as absences;
+    // in December, auto-computed 13th month pay is included in extraEarnings as well)
     const expected = new Decimal(line.basicPay)
       .minus(line.absencesDeduction)
       .minus(line.lateDeduction)
@@ -225,6 +226,7 @@ describe('payroll uses the calendar, shifts and night hours', () => {
       .plus(line.nightDiffPay)
       .plus(line.overtimePay)
       .plus(line.allowances)
+      .plus(line.extraEarnings ?? 0)
     expect(line.grossPay).toBe(expected.toFixed(2))
     expect(Number(line.holidayPay)).toBeGreaterThan(0)
   })

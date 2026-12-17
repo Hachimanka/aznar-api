@@ -1,9 +1,10 @@
 import { Router } from 'express'
 import bcrypt from 'bcryptjs'
-import { and, asc, desc, eq, gte, inArray, lt, lte, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
 import {
+  announcementComments,
   announcements,
   auditLog,
   attendance,
@@ -27,7 +28,7 @@ import { assertDatesOpen, assertEmployed, isFilingKind, parseFiling, structuredK
 import { loansOf } from '../services/loans.js'
 import { leaveBalances } from '../services/leaveBalances.js'
 import { getAvatar, getHolidays, getSetting, type CompanyInfo } from '../services/core.js'
-import { getGeofence, getPrivacy, tagLocation } from '../services/platform.js'
+import { getGeofence, getPrivacy, personalDataExport, tagLocation } from '../services/platform.js'
 import { answerInquiry, inquiryAiEnabled } from '../services/inquiry.js'
 import rateLimit from 'express-rate-limit'
 import { azoneAnnouncement, azoneDay, azoneEmployee, azoneLeave, azoneNotification, azonePayslip, azoneRequest } from '../services/serializers.js'
@@ -319,6 +320,17 @@ azoneRouter.post(
   }),
 )
 
+/** Right of access (Data Privacy Act): the employee downloads everything held about them */
+azoneRouter.get(
+  '/privacy/export',
+  handler(async (req) => {
+    const data = await personalDataExport(employeeIdOf(req))
+    if (!data) throw notFound('Employee')
+    await db().insert(auditLog).values({ actor: data.subject.name, actorId: auth(req).userId, action: 'Downloaded their personal data', target: data.subject.employeeNo })
+    return data
+  }),
+)
+
 azoneRouter.get(
   '/attendance',
   handler(async (req) => {
@@ -489,8 +501,29 @@ azoneRouter.get(
 
 async function visibleTo(employeeId: string) {
   const e = await me(employeeId)
-  return and(eq(announcements.status, 'published'), or(eq(announcements.audience, 'all'), eq(announcements.audience, e.department)))
+  const today = manilaDate()
+  return and(
+    eq(announcements.status, 'published'),
+    or(eq(announcements.audience, 'all'), eq(announcements.audience, e.department)),
+    or(isNull(announcements.displayUntil), gte(announcements.displayUntil, today)),
+  )
 }
+
+async function commentCountsFor(ids: string[]) {
+  const map = new Map<string, number>()
+  if (!ids.length) return map
+  const rows = await db()
+    .select({ announcementId: announcementComments.announcementId, n: sql<number>`count(*)::int` })
+    .from(announcementComments)
+    .where(inArray(announcementComments.announcementId, ids))
+    .groupBy(announcementComments.announcementId)
+  for (const r of rows) map.set(r.announcementId, r.n)
+  return map
+}
+
+const commentSchema = z.object({
+  body: z.string().trim().min(1, 'Write a comment').max(1000, 'Keep comments under 1,000 characters'),
+})
 
 azoneRouter.get(
   '/announcements',
@@ -501,19 +534,123 @@ azoneRouter.get(
       .where(await visibleTo(employeeIdOf(req)))
       .orderBy(desc(announcements.pinned), desc(announcements.publishedAt))
       .limit(50)
-    return list.map(azoneAnnouncement)
+    const counts = await commentCountsFor(list.map((a) => a.id))
+    return list.map((a) => azoneAnnouncement(a, counts.get(a.id) ?? 0))
   }),
 )
 
 azoneRouter.get(
   '/announcements/:id',
   handler(async (req) => {
+    const annId = uuid(req.params.id, 'Announcement')
     const [a] = await db()
       .select()
       .from(announcements)
-      .where(and(eq(announcements.id, uuid(req.params.id, 'Announcement')), await visibleTo(employeeIdOf(req))))
+      .where(and(eq(announcements.id, annId), await visibleTo(employeeIdOf(req))))
     if (!a) throw notFound('Announcement')
-    return azoneAnnouncement(a)
+    const counts = await commentCountsFor([a.id])
+    return azoneAnnouncement(a, counts.get(a.id) ?? 0)
+  }),
+)
+
+azoneRouter.get(
+  '/announcements/:id/comments',
+  handler(async (req) => {
+    const empId = employeeIdOf(req)
+    const userId = auth(req).userId
+    const annId = uuid(req.params.id, 'Announcement')
+    const [a] = await db()
+      .select({ id: announcements.id })
+      .from(announcements)
+      .where(and(eq(announcements.id, annId), await visibleTo(empId)))
+    if (!a) throw notFound('Announcement')
+
+    const rows = await db()
+      .select()
+      .from(announcementComments)
+      .where(eq(announcementComments.announcementId, annId))
+      .orderBy(asc(announcementComments.createdAt))
+      .limit(200)
+
+    const empIds = [...new Set(rows.map((r) => r.employeeId).filter((x): x is string => Boolean(x)))]
+    const avatars = empIds.length
+      ? await db()
+          .select({ employeeId: employeeAvatars.employeeId, dataUrl: employeeAvatars.dataUrl })
+          .from(employeeAvatars)
+          .where(inArray(employeeAvatars.employeeId, empIds))
+      : []
+    const avatarMap = new Map(avatars.map((x) => [x.employeeId, x.dataUrl]))
+
+    return rows.map((r) => ({
+      id: r.id,
+      announcementId: r.announcementId,
+      authorName: r.authorName,
+      authorTitle: r.authorTitle,
+      avatarUrl: r.employeeId ? (avatarMap.get(r.employeeId) ?? null) : null,
+      body: r.body,
+      createdAt: r.createdAt.toISOString(),
+      isMine: r.userId === userId || r.employeeId === empId,
+    }))
+  }),
+)
+
+azoneRouter.post(
+  '/announcements/:id/comments',
+  handler(async (req, res) => {
+    const empId = employeeIdOf(req)
+    const userId = auth(req).userId
+    const annId = uuid(req.params.id, 'Announcement')
+    const [a] = await db()
+      .select({ id: announcements.id })
+      .from(announcements)
+      .where(and(eq(announcements.id, annId), await visibleTo(empId)))
+    if (!a) throw notFound('Announcement')
+
+    const { body } = parse(commentSchema, req.body)
+    const emp = await me(empId)
+    const authorName = `${emp.firstName} ${emp.lastName}`.trim()
+    const [created] = await db()
+      .insert(announcementComments)
+      .values({
+        announcementId: annId,
+        userId,
+        employeeId: empId,
+        authorName,
+        authorTitle: emp.position || emp.department || 'Employee',
+        body,
+      })
+      .returning()
+
+    const avatarUrl = await getAvatar(empId)
+    res.status(201)
+    return {
+      id: created.id,
+      announcementId: created.announcementId,
+      authorName: created.authorName,
+      authorTitle: created.authorTitle,
+      avatarUrl,
+      body: created.body,
+      createdAt: created.createdAt.toISOString(),
+      isMine: true,
+    }
+  }),
+)
+
+azoneRouter.delete(
+  '/announcements/:id/comments/:commentId',
+  handler(async (req, res) => {
+    const empId = employeeIdOf(req)
+    const userId = auth(req).userId
+    const annId = uuid(req.params.id, 'Announcement')
+    const commentId = uuid(req.params.commentId, 'Comment')
+    const [existing] = await db()
+      .select()
+      .from(announcementComments)
+      .where(and(eq(announcementComments.id, commentId), eq(announcementComments.announcementId, annId)))
+    if (!existing) throw notFound('Comment')
+    if (existing.userId !== userId && existing.employeeId !== empId) throw forbidden('You can only delete your own comments')
+    await db().delete(announcementComments).where(eq(announcementComments.id, commentId))
+    res.status(204).end()
   }),
 )
 

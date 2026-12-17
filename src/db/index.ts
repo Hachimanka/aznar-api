@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
 import { fileURLToPath } from 'node:url'
@@ -8,17 +9,27 @@ export type Db = PostgresJsDatabase<typeof schema>
 export type Tx = Parameters<Parameters<Db['transaction']>[0]>[0]
 export type Exec = Db | Tx
 
-export const migrationsFolder = fileURLToPath(new URL('../../drizzle', import.meta.url))
+/** Lazily resolved so Cloudflare Workers bundling never evaluates `fileURLToPath` at runtime. */
+export function getMigrationsFolder() {
+  return fileURLToPath(new URL('../../drizzle', import.meta.url))
+}
 
 /**
- * Serverless functions start and stop often. Keep one client on the global object so warm
- * invocations reuse it instead of opening new connections each time.
+ * Per-request DB context for Cloudflare Workers (where TCP sockets cannot be shared across requests).
+ * On Node / Vercel / Vitest this store is empty and `db()` falls back to the warm global pool below.
+ */
+const requestDb = new AsyncLocalStorage<Db>()
+
+/**
+ * Serverless functions on Node/Vercel reuse one warm pool on globalThis.
  */
 type State = { db: Db | null; close: (() => Promise<void>) | null }
 const g = globalThis as typeof globalThis & { __aznarDb?: State }
 const state: State = (g.__aznarDb ??= { db: null, close: null })
 
 export function db(): Db {
+  const scoped = requestDb.getStore()
+  if (scoped) return scoped
   if (!state.db) throw new Error('Database not connected')
   return state.db
 }
@@ -29,10 +40,42 @@ export function db(): Db {
  */
 export function connectDb(url: string) {
   if (state.db) return state.db
-  const client = postgres(url, { prepare: false, max: 5, idle_timeout: 20, connect_timeout: 10 })
+  // fetch_types: false prevents postgres-js from deadlocking Supavisor's transaction pooler under concurrent queries
+  const client = postgres(url, {
+    prepare: false,
+    fetch_types: false,
+    max: 10,
+    idle_timeout: 20,
+    max_lifetime: 60 * 5,
+    keep_alive: 30,
+    connect_timeout: 10,
+  })
   state.db = drizzle(client, { schema })
   state.close = () => client.end({ timeout: 5 })
   return state.db
+}
+
+/**
+ * Cloudflare Workers request-scoped Postgres connection.
+ * Creates a fresh lightweight client bound to the current request's AsyncLocalStorage
+ * and schedules clean teardown via `waitUntil` so sockets are never reused across isolates/requests.
+ */
+export async function runWithRequestDb<T>(url: string, fn: () => Promise<T>, waitUntil?: (p: Promise<unknown>) => void): Promise<T> {
+  const client = postgres(url, {
+    prepare: false,
+    fetch_types: false,
+    max: 3,
+    idle_timeout: 5,
+    connect_timeout: 10,
+  })
+  const scopedDb = drizzle(client, { schema })
+  try {
+    return await requestDb.run(scopedDb, fn)
+  } finally {
+    const closing = client.end({ timeout: 3 }).catch(() => {})
+    if (waitUntil) waitUntil(closing)
+    else await closing
+  }
 }
 
 /** In-process Postgres (PGlite) for local dev and tests — no Supabase needed. Runs migrations. */
@@ -44,7 +87,7 @@ export async function connectMemoryDb() {
   ])
   const client = new PGlite()
   const memDb = drizzlePglite(client, { schema })
-  await migrate(memDb, { migrationsFolder })
+  await migrate(memDb, { migrationsFolder: getMigrationsFolder() })
   // Same query API as the postgres-js driver
   state.db = memDb as unknown as Db
   state.close = () => client.close()
