@@ -31,8 +31,9 @@ const loginSchema = z.object({
   role: z.string().optional(),
 })
 
-// Compared against when the email doesn't exist, so response time doesn't reveal valid accounts
-const DUMMY_HASH = bcrypt.hashSync('not-a-real-account', 10)
+// Precomputed cost-10 bcrypt hash compared against when the email doesn't exist,
+// so response time doesn't reveal valid accounts (static so Workers startup never invokes crypto RNG).
+const DUMMY_HASH = '$2b$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi'
 
 authRouter.post(
   '/login',

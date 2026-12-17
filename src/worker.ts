@@ -1,9 +1,12 @@
 import http from 'node:http'
+import bcrypt from 'bcryptjs'
 import { httpServerHandler } from 'cloudflare:node'
 import { createApp } from './app.js'
 import { applyRuntimeEnv, config } from './config.js'
 import { runWithRequestDb } from './db/index.js'
 import { runLicenseAlerts } from './services/shipping.js'
+
+bcrypt.setRandomFallback((len) => Array.from(globalThis.crypto.getRandomValues(new Uint8Array(len))))
 
 const PORT = 8787
 const app = createApp()
