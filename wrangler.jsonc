@@ -13,9 +13,9 @@
   },
   "vars": {
     "NODE_ENV": "production",
-    "APAY_URL": "https://pay.aznar.app",
-    "AZONE_URL": "https://my.aznar.app",
-    "CORS_ORIGINS": "https://pay.aznar.app,https://my.aznar.app",
+    "APAY_URL": "https://apay.aznar.app",
+    "AZONE_URL": "https://azone.aznar.app",
+    "CORS_ORIGINS": "https://apay.aznar.app,https://azone.aznar.app",
     "MAIL_FROM": "APAY <no-reply@aznar.com>"
   }
 }

@@ -106,7 +106,7 @@ platformRouter.post(
     const temp = temporaryPassword()
     const [u] = await db()
       .insert(users)
-      .values({ email, name: input.name, title: input.title, role: input.role, passwordHash: await bcrypt.hash(temp, 10) })
+      .values({ email, name: input.name, title: input.title, role: input.role, passwordHash: await bcrypt.hash(temp, 10), mustChangePassword: true })
       .returning()
     await audit(req, 'Added APAY account', `${u.name} · ${roleLabels[input.role]}`)
     res.status(201)

@@ -1,8 +1,8 @@
 import { Router } from 'express'
-import { and, asc, desc, eq, isNull } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNull, ne } from 'drizzle-orm'
 import { z } from 'zod'
-import { db } from '../db/index.js'
-import { cadetStages, cadets, crewAssignments, disembarkReasons, employees, vessels, vesselTypes } from '../db/schema.js'
+import { db, type Exec } from '../db/index.js'
+import { cadetStages, cadets, crewAssignments, crewRotations, disembarkReasons, employees, vessels, vesselTypes } from '../db/schema.js'
 import { badRequest, conflict, handler, isoDay, notFound, parse, uuid } from '../lib/http.js'
 import { manilaDate } from '../lib/dates.js'
 import { auth, requirePermission } from '../middleware/auth.js'
@@ -223,6 +223,214 @@ shippingRouter.post(
       await audit(req, input.transferTo ? 'Transferred crew' : 'Recorded disembarkation', `${e?.firstName} ${e?.lastName} · ${input.date}`, tx)
       return { closed: stintView(closed, {}), next: next ? stintView(next, {}) : undefined }
     })
+  }),
+)
+
+/* ------------------------------ Crew rotation plan ------------------------------ */
+
+type RotationRow = typeof crewRotations.$inferSelect
+
+/** Rotations with vessel, joining seafarer and the person being relieved filled in */
+async function rotationViews(rows: RotationRow[], q: Exec = db()) {
+  const empIds = [...new Set(rows.map((r) => r.joiningEmployeeId).filter((x): x is string => !!x))]
+  const stintIds = [...new Set(rows.map((r) => r.relievesId).filter((x): x is string => !!x))]
+  const vesselIds = [...new Set(rows.map((r) => r.vesselId))]
+  const [emps, stints, vs] = await Promise.all([
+    empIds.length
+      ? q.select({ id: employees.id, firstName: employees.firstName, lastName: employees.lastName, employeeNo: employees.employeeNo }).from(employees).where(inArray(employees.id, empIds))
+      : [],
+    stintIds.length
+      ? q
+          .select({ a: crewAssignments, firstName: employees.firstName, lastName: employees.lastName })
+          .from(crewAssignments)
+          .innerJoin(employees, eq(employees.id, crewAssignments.employeeId))
+          .where(inArray(crewAssignments.id, stintIds))
+      : [],
+    vesselIds.length ? q.select({ id: vessels.id, name: vessels.name }).from(vessels).where(inArray(vessels.id, vesselIds)) : [],
+  ])
+  const today = manilaDate()
+  return rows.map((r) => {
+    const e = emps.find((x) => x.id === r.joiningEmployeeId)
+    const s = stints.find((x) => x.a.id === r.relievesId)
+    return {
+      id: r.id,
+      vesselId: r.vesselId,
+      vesselName: vs.find((v) => v.id === r.vesselId)?.name,
+      rank: r.rank,
+      plannedDate: r.plannedDate,
+      port: r.port,
+      joiningEmployeeId: r.joiningEmployeeId ?? undefined,
+      joiningName: e ? `${e.firstName} ${e.lastName}` : undefined,
+      joiningNo: e?.employeeNo,
+      relievesId: r.relievesId ?? undefined,
+      relievesName: s ? `${s.firstName} ${s.lastName}` : undefined,
+      relievesRank: s?.a.rank,
+      relievesDaysAboard: s ? stintDays(s.a) : undefined,
+      status: r.status,
+      overdue: r.status === 'planned' && r.plannedDate < today,
+      stintId: r.stintId ?? undefined,
+      remarks: r.remarks,
+    }
+  })
+}
+
+const rotationSchema = z.object({
+  vesselId: z.uuid(),
+  rank: z.string().trim().min(2).max(60),
+  plannedDate: isoDay,
+  port: z.string().trim().max(80).default(''),
+  joiningEmployeeId: z.uuid().nullable().default(null),
+  relievesId: z.uuid().nullable().default(null),
+  remarks: z.string().trim().max(500).default(''),
+})
+
+/** Planned crew changes, soonest first (`?status=planned|completed|cancelled|all`, default planned) */
+shippingRouter.get(
+  '/rotations',
+  handler(async (req) => {
+    const { status } = parse(z.object({ status: z.enum(['planned', 'completed', 'cancelled', 'all']).default('planned') }), req.query)
+    const rows = await db()
+      .select()
+      .from(crewRotations)
+      .where(status === 'all' ? undefined : eq(crewRotations.status, status))
+      .orderBy(status === 'planned' ? asc(crewRotations.plannedDate) : desc(crewRotations.plannedDate))
+      .limit(1000)
+    return rotationViews(rows)
+  }),
+)
+
+async function saveRotation(req: Parameters<typeof auth>[0], id?: string) {
+  const input = parse(rotationSchema, req.body)
+  const q = db()
+  if (id) {
+    const [cur] = await q.select().from(crewRotations).where(eq(crewRotations.id, id))
+    if (!cur) throw notFound('Crew change')
+    if (cur.status !== 'planned') throw conflict('Only a planned crew change can be edited')
+  }
+  const [v] = await q.select().from(vessels).where(eq(vessels.id, input.vesselId))
+  if (!v) throw notFound('Vessel')
+  if (input.joiningEmployeeId) {
+    const [e] = await q.select().from(employees).where(eq(employees.id, input.joiningEmployeeId))
+    if (!e) throw notFound('Employee')
+    if (e.status === 'resigned') throw badRequest(`${e.firstName} ${e.lastName} has left the company`)
+    const busy = await q
+      .select({ id: crewRotations.id })
+      .from(crewRotations)
+      .where(and(eq(crewRotations.joiningEmployeeId, input.joiningEmployeeId), eq(crewRotations.status, 'planned'), eq(crewRotations.plannedDate, input.plannedDate), id ? ne(crewRotations.id, id) : undefined))
+    if (busy.length) throw conflict(`${e.firstName} ${e.lastName} is already lined up for another crew change that day`)
+  }
+  if (input.relievesId) {
+    const [s] = await q.select().from(crewAssignments).where(eq(crewAssignments.id, input.relievesId))
+    if (!s) throw notFound('Crew record')
+    if (s.disembarkDate) throw badRequest('That seafarer has already disembarked')
+    if (s.vesselId !== input.vesselId) throw badRequest('The person being relieved is aboard a different vessel')
+    if (input.joiningEmployeeId === s.employeeId) throw badRequest('A seafarer can’t relieve themselves')
+    if (input.plannedDate < s.embarkDate) throw badRequest('The crew change is before that seafarer embarked')
+    const dup = await q
+      .select({ id: crewRotations.id })
+      .from(crewRotations)
+      .where(and(eq(crewRotations.relievesId, input.relievesId), eq(crewRotations.status, 'planned'), id ? ne(crewRotations.id, id) : undefined))
+    if (dup.length) throw conflict('A relief is already planned for that seafarer')
+  }
+  const [r] = id
+    ? await q.update(crewRotations).set(input).where(eq(crewRotations.id, id)).returning()
+    : await q.insert(crewRotations).values({ ...input, createdById: auth(req).userId }).returning()
+  await audit(req, id ? 'Updated crew change' : 'Planned crew change', `${v.name} · ${input.rank} · ${input.plannedDate}`)
+  return (await rotationViews([r]))[0]
+}
+
+shippingRouter.post(
+  '/rotations',
+  requirePermission('employees.manage'),
+  handler(async (req, res) => {
+    const r = await saveRotation(req)
+    res.status(201)
+    return r
+  }),
+)
+shippingRouter.put(
+  '/rotations/:id',
+  requirePermission('employees.manage'),
+  handler((req) => saveRotation(req, uuid(req.params.id, 'Crew change'))),
+)
+
+/**
+ * Carry out a planned crew change: the relieved seafarer disembarks (end of contract), and the joining seafarer embarks.
+ * If the joiner is aboard another vessel, that stint is closed as a transfer the same day.
+ */
+shippingRouter.post(
+  '/rotations/:id/complete',
+  requirePermission('employees.manage'),
+  handler(async (req) => {
+    const id = uuid(req.params.id, 'Crew change')
+    const input = parse(z.object({ date: isoDay.optional(), port: z.string().trim().max(80).optional() }), req.body ?? {})
+    return db().transaction(async (tx) => {
+      const [r] = await tx.select().from(crewRotations).where(eq(crewRotations.id, id)).for('update')
+      if (!r) throw notFound('Crew change')
+      if (r.status !== 'planned') throw conflict(`This crew change is already ${r.status}`)
+      if (!r.joiningEmployeeId) throw badRequest('Line up who is joining first')
+      const date = input.date ?? r.plannedDate
+      const port = input.port ?? r.port
+      if (date > manilaDate()) throw badRequest('A crew change can’t be completed before it happens')
+      const [e] = await tx.select().from(employees).where(eq(employees.id, r.joiningEmployeeId))
+      if (!e) throw notFound('Employee')
+      if (date < e.hireDate) throw badRequest('Embarkation is before the employee was hired')
+
+      if (r.relievesId) {
+        const [s] = await tx.select().from(crewAssignments).where(eq(crewAssignments.id, r.relievesId)).for('update')
+        if (s && !s.disembarkDate) {
+          if (date < s.embarkDate) throw badRequest('Disembarkation can’t be before embarkation')
+          await tx.update(crewAssignments).set({ disembarkDate: date, disembarkPort: port, disembarkReason: 'end_of_contract' }).where(eq(crewAssignments.id, s.id))
+        }
+      }
+      // Joining from another vessel: close that stint as a transfer
+      const [elsewhere] = await tx
+        .select()
+        .from(crewAssignments)
+        .where(and(eq(crewAssignments.employeeId, e.id), isNull(crewAssignments.disembarkDate)))
+      if (elsewhere) {
+        if (elsewhere.vesselId === r.vesselId) throw conflict(`${e.firstName} ${e.lastName} is already aboard this vessel`)
+        if (date < elsewhere.embarkDate) throw badRequest('The crew change is before their current embarkation')
+        await tx.update(crewAssignments).set({ disembarkDate: date, disembarkPort: port, disembarkReason: 'transfer' }).where(eq(crewAssignments.id, elsewhere.id))
+      }
+      const stint = { employeeId: e.id, embarkDate: date, disembarkDate: null }
+      await assertNoOverlap(stint, tx)
+      const [a] = await tx
+        .insert(crewAssignments)
+        .values({ ...stint, vesselId: r.vesselId, rank: r.rank, embarkPort: port, remarks: r.remarks, createdById: auth(req).userId })
+        .returning()
+      const [done] = await tx.update(crewRotations).set({ status: 'completed', plannedDate: date, port, stintId: a.id }).where(eq(crewRotations.id, id)).returning()
+      await audit(req, 'Completed crew change', `${e.firstName} ${e.lastName} · ${r.rank} · ${date}`, tx)
+      return (await rotationViews([done], tx))[0]
+    })
+  }),
+)
+
+shippingRouter.post(
+  '/rotations/:id/cancel',
+  requirePermission('employees.manage'),
+  handler(async (req) => {
+    const id = uuid(req.params.id, 'Crew change')
+    const [r] = await db().select().from(crewRotations).where(eq(crewRotations.id, id))
+    if (!r) throw notFound('Crew change')
+    if (r.status !== 'planned') throw conflict(`This crew change is already ${r.status}`)
+    const [u] = await db().update(crewRotations).set({ status: 'cancelled' }).where(eq(crewRotations.id, id)).returning()
+    await audit(req, 'Cancelled crew change', `${r.rank} · ${r.plannedDate}`)
+    return (await rotationViews([u]))[0]
+  }),
+)
+
+shippingRouter.delete(
+  '/rotations/:id',
+  requirePermission('employees.manage'),
+  handler(async (req, res) => {
+    const id = uuid(req.params.id, 'Crew change')
+    const [r] = await db().select().from(crewRotations).where(eq(crewRotations.id, id))
+    if (!r) throw notFound('Crew change')
+    if (r.status === 'completed') throw conflict('A completed crew change is part of the record; it can’t be deleted')
+    await db().delete(crewRotations).where(eq(crewRotations.id, id))
+    await audit(req, 'Deleted crew change', `${r.rank} · ${r.plannedDate}`)
+    res.status(204).end()
   }),
 )
 

@@ -58,7 +58,7 @@ describe('access rights (#85)', () => {
     expect(created.status, JSON.stringify(created.body)).toBe(201)
     expect(created.body.temporaryPassword).toHaveLength(12)
     financeId = created.body.account.id
-    await db().update(users).set({ passwordHash: await bcrypt.hash(PASSWORD, 4) }).where(eq(users.id, financeId))
+    await db().update(users).set({ passwordHash: await bcrypt.hash(PASSWORD, 4), mustChangePassword: false }).where(eq(users.id, financeId))
 
     expect((await login('fiona@aznar.com')).status).toBe(403)
 

@@ -54,7 +54,9 @@ authRouter.post(
       if (!staffRoles.includes(user.role as StaffRole) || !canUseApay(user.role)) throw forbidden('Your account has no access to APAY. Ask HR to grant it.')
       await touch()
       return {
-        token: signToken({ userId: user.id, name: user.name, role: user.role, employeeId: user.employeeId ?? undefined, app }),
+        token: signToken({ userId: user.id, name: user.name, role: user.role, employeeId: user.employeeId ?? undefined, app, mustChangePassword: user.mustChangePassword }),
+        // APAY shows only the "choose a new password" screen until this is cleared
+        mustChangePassword: user.mustChangePassword,
         user: {
           id: user.id,
           name: user.name,

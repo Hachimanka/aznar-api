@@ -19,7 +19,7 @@ import {
   users,
   type GeoPoint,
 } from '../db/schema.js'
-import { badRequest, conflict, forbidden, handler, isoDay, notFound, parse, uuid } from '../lib/http.js'
+import { HttpError, badRequest, conflict, forbidden, handler, isoDay, notFound, parse, uuid } from '../lib/http.js'
 import { eachDay, lastDayOfMonth, manilaDate } from '../lib/dates.js'
 import { auth, employeeIdOf, requireAuth, signToken } from '../middleware/auth.js'
 import { employeeDays } from '../services/attendance.js'
@@ -36,6 +36,22 @@ import { azoneAnnouncement, azoneDay, azoneEmployee, azoneLeave, azoneNotificati
 /** Employee self-service. Every route acts only on the signed-in employee's own data. */
 export const azoneRouter = Router()
 azoneRouter.use(requireAuth('azone'))
+
+/**
+ * Checked on every request, not just at sign-in: once HR marks the employee resigned (or deactivates the account),
+ * any AZONE session still open stops working immediately. 401 makes the app sign out.
+ */
+azoneRouter.use((req, _res, next) => {
+  const { userId, employeeId } = auth(req)
+  if (!employeeId) return next(new HttpError(401, 'Your account is not linked to an active employee record'))
+  db()
+    .select({ active: users.active, status: employees.status })
+    .from(users)
+    .innerJoin(employees, eq(employees.id, employeeId))
+    .where(eq(users.id, userId))
+    .then(([row]) => next(row?.active && row.status !== 'resigned' ? undefined : new HttpError(401, 'Your AZONE access has ended. Contact HR if this is a mistake.')))
+    .catch(next)
+})
 
 /** POST here is the only thing a session signed in with an HR-issued password may do. */
 const CHANGE_PASSWORD_PATH = '/me/password'

@@ -38,10 +38,26 @@ export function db(): Db {
  * Connect to Supabase Postgres. Use the pooler URL (port 6543, "Transaction" mode) for the API on Vercel.
  * Prepared statements are disabled because the transaction pooler doesn't support them.
  */
+/**
+ * Always encrypt the connection to a remote database (Supabase accepts plain-text connections, which would send
+ * payroll data and password hashes unencrypted between the API and the database). Local databases and URLs that
+ * set their own `sslmode` are left alone.
+ */
+export function sslFor(url: string): false | 'require' | undefined {
+  try {
+    const u = new URL(url)
+    if (u.searchParams.has('sslmode')) return undefined
+    return ['localhost', '127.0.0.1', '::1'].includes(u.hostname) ? false : 'require'
+  } catch {
+    return 'require'
+  }
+}
+
 export function connectDb(url: string) {
   if (state.db) return state.db
   // fetch_types: false prevents postgres-js from deadlocking Supavisor's transaction pooler under concurrent queries
   const client = postgres(url, {
+    ssl: sslFor(url),
     prepare: false,
     fetch_types: false,
     max: 10,
@@ -61,6 +77,8 @@ export function connectDb(url: string) {
  * and schedules clean teardown via `waitUntil` so sockets are never reused across isolates/requests.
  */
 export async function runWithRequestDb<T>(url: string, fn: () => Promise<T>, waitUntil?: (p: Promise<unknown>) => void): Promise<T> {
+  // No forced TLS here: the Workers runtime rejects Supabase's privately-signed pooler certificate.
+  // Encrypt this hop with Cloudflare Hyperdrive instead (it verifies the database's TLS on our behalf).
   const client = postgres(url, {
     prepare: false,
     fetch_types: false,

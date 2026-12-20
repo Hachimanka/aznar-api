@@ -8,10 +8,11 @@ import { adjustments, announcementComments, announcements, attendance, attendanc
 import { OFFICIAL_HOLIDAYS } from '../lib/holidays.js'
 import { movementFor, recordLabels, recordSchemas } from '../services/employeeRecords.js'
 import { applyFiling, assertDatesOpen, assertEmployed, filingTitles, isFilingKind, parseFiling } from '../services/filings.js'
-import { badRequest, conflict, forbidden, handler, isUuid, isoDay, notFound, parse, pesoString, uuid } from '../lib/http.js'
+import { HttpError, badRequest, conflict, forbidden, handler, isUuid, isoDay, notFound, parse, pesoString, uuid } from '../lib/http.js'
 import { canUseApay, staffRoles, type StaffRole } from '../lib/permissions.js'
 import { loadRoleMatrix } from '../services/roles.js'
-import { auth, requireAny, requireAuth, requirePermission } from '../middleware/auth.js'
+import { auth, requireAny, requireAuth, requirePermission, signToken } from '../middleware/auth.js'
+import { newPasswordSchema } from './azone.js'
 import { cutoffAttendance, dailyAttendance, punchInstants } from '../services/attendance.js'
 import { manilaDate } from '../lib/dates.js'
 import { audit, getAvatar, getPayrollSettings, notify, saveSetting } from '../services/core.js'
@@ -27,12 +28,45 @@ import { apayAdjustment, apayAnnouncement, apayAudit, apayEmployee, apayEmployee
 
 /** HR / payroll operations. Staff accounts only; each write checks a permission. */
 export const apayRouter = Router()
+/** POST here is the only thing a session signed in with a temporary password may do. */
+const CHANGE_PASSWORD_PATH = '/me/password'
+
 apayRouter.use(requireAuth('apay'), (req, _res, next) => {
-  // Access rights can change while someone is signed in: check the current matrix on every request
-  loadRoleMatrix()
-    .then(() => (staffRoles.includes(auth(req).role as StaffRole) && canUseApay(auth(req).role) ? next() : next(forbidden())))
+  // Access rights can change while someone is signed in: check the current matrix (and that the account is still active) on every request
+  const a = auth(req)
+  Promise.all([loadRoleMatrix(), db().select({ active: users.active }).from(users).where(eq(users.id, a.userId))])
+    .then(([, [u]]) => {
+      if (!u?.active) return next(new HttpError(401, 'Your APAY account has been deactivated. Contact HR if this is a mistake.'))
+      if (!(staffRoles.includes(a.role as StaffRole) && canUseApay(a.role))) return next(forbidden())
+      // Server-side gate for the forced change: nothing else works (even by calling the API directly) until it's done
+      if (a.mustChangePassword && !(req.method === 'POST' && req.path === CHANGE_PASSWORD_PATH)) return next(forbidden('Please choose a new password first.'))
+      next()
+    })
     .catch(next)
 })
+
+/** Replace a temporary password (new staff account or reset); returns a fresh session without the "must change" mark */
+apayRouter.post(
+  CHANGE_PASSWORD_PATH,
+  handler(async (req) => {
+    const { currentPassword, newPassword } = parse(z.object({ currentPassword: z.string().min(1).max(200), newPassword: newPasswordSchema }), req.body)
+    const a = auth(req)
+    const [user] = await db().select().from(users).where(eq(users.id, a.userId))
+    if (!user || !user.active) throw notFound('Account')
+    if (!(await bcrypt.compare(currentPassword, user.passwordHash))) throw badRequest('Your current password is incorrect')
+    if (await bcrypt.compare(newPassword, user.passwordHash)) throw badRequest('Choose a password different from your current one')
+    const [saved] = await db()
+      .update(users)
+      .set({ passwordHash: await bcrypt.hash(newPassword, 10), mustChangePassword: false })
+      .where(eq(users.id, user.id))
+      .returning()
+    await db().insert(auditLog).values({ actor: user.name, actorId: user.id, action: 'Changed their APAY password', target: user.email })
+    return {
+      token: signToken({ userId: saved.id, name: saved.name, role: saved.role, employeeId: saved.employeeId ?? undefined, app: 'apay' }),
+      mustChangePassword: false,
+    }
+  }),
+)
 
 async function employeeIndex(ids?: string[]) {
   if (ids && !ids.length) return new Map()
@@ -887,8 +921,8 @@ const announcementImageUrl = z
   .string()
   .max(1_600_000, 'Image is too large (keep under 1.2 MB)')
   .refine(
-    (v) => v === '' || /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(v) || /^https?:\/\/.+/i.test(v),
-    'Image must be a valid JPG, PNG, WebP, or image URL',
+    (v) => v === '' || /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(v) || /^https:\/\/[^\s"'<>]+$/i.test(v),
+    'Image must be a valid JPG, PNG, WebP, or an https:// image URL',
   )
 
 const announcementSchema = z

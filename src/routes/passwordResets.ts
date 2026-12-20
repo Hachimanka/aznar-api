@@ -19,6 +19,7 @@ export const passwordResetsRouter = Router()
 passwordResetsRouter.use(
   requireAuth('apay'),
   (req, _res, next) => {
+    if (auth(req).mustChangePassword) return next(forbidden('Please choose a new password first.'))
     loadRoleMatrix()
       .then(() => (staffRoles.includes(auth(req).role as StaffRole) && can(auth(req).role, 'employees.manage') ? next() : next(forbidden())))
       .catch(next)
@@ -55,7 +56,7 @@ passwordResetsRouter.get(
 
 async function pending(id: string) {
   const [row] = await db()
-    .select({ id: passwordResetRequests.id, userId: passwordResetRequests.userId, email: users.email })
+    .select({ id: passwordResetRequests.id, userId: passwordResetRequests.userId, email: users.email, role: users.role })
     .from(passwordResetRequests)
     .innerJoin(users, eq(users.id, passwordResetRequests.userId))
     .where(and(eq(passwordResetRequests.id, uuid(id, 'Reset request')), eq(passwordResetRequests.status, 'pending')))
@@ -68,6 +69,8 @@ passwordResetsRouter.post(
   '/:id/resolve',
   handler(async (req) => {
     const request = await pending(req.params.id as string)
+    // Otherwise anyone allowed to manage employees could take over an HR / payroll account through its reset
+    if (request.role !== 'employee' && auth(req).role !== 'hr') throw forbidden('Only HR can reset the password of an APAY staff account')
     const password = temporaryPassword()
     const passwordHash = await bcrypt.hash(password, 10)
     await db().transaction(async (tx) => {

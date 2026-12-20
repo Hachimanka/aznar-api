@@ -42,7 +42,7 @@ export function requireAuth(app: App) {
     const token = header?.startsWith('Bearer ') ? header.slice(7) : undefined
     if (!token) return next(new HttpError(401, 'Sign in required'))
     try {
-      const p = jwt.verify(token, config.JWT_SECRET, { issuer: 'aznar-api', audience: app }) as jwt.JwtPayload
+      const p = jwt.verify(token, config.JWT_SECRET, { issuer: 'aznar-api', audience: app, algorithms: ['HS256'] }) as jwt.JwtPayload
       req.auth = { userId: p.sub!, name: p.name, role: p.role, employeeId: p.employeeId, app, mustChangePassword: p.pwc === true }
       next()
     } catch {

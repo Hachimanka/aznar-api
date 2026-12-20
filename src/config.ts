@@ -32,7 +32,8 @@ function parseEnv(raw: Record<string, string | undefined>, allowDevFallback: boo
     ...raw,
     // Tests, local in-memory dev, and Cloudflare Workers module-init (before fetch injects secrets)
     // may not have JWT_SECRET yet; applyRuntimeEnv() enforces real secrets on production requests.
-    JWT_SECRET: raw.JWT_SECRET ?? (!isProd || allowDevFallback ? 'dev-only-secret-not-for-production-use-0000' : undefined),
+    // Never against a real database: a deployment missing JWT_SECRET must fail to start, not run with a public secret
+    JWT_SECRET: raw.JWT_SECRET ?? ((!isProd && !raw.DATABASE_URL) || allowDevFallback ? 'dev-only-secret-not-for-production-use-0000' : undefined),
   })
 
   if (!parsed.success) {

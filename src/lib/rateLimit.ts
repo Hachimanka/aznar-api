@@ -44,11 +44,23 @@ class LazyMemoryStore implements Store {
   }
 }
 
-function clientIp(req: Request): string {
-  const cfIp = req.headers['cf-connecting-ip']
-  if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim()
-  const xff = req.headers['x-forwarded-for']
-  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0]!.trim()
+const isWorkers = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers'
+const isVercel = !!process.env.VERCEL
+
+/**
+ * The client IP, read only from a header the hosting platform sets itself. Anything a caller can send
+ * (e.g. CF-Connecting-IP on Vercel, or a forged X-Forwarded-For) must not be trusted, or one attacker
+ * could pretend to be a new IP on every request and skip the sign-in limits.
+ */
+export function clientIp(req: Request): string {
+  const header = (name: string) => {
+    const v = req.headers[name]
+    return typeof v === 'string' && v.trim() ? v.split(',')[0]!.trim() : undefined
+  }
+  if (isWorkers) return header('cf-connecting-ip') ?? 'unknown'
+  // Vercel overwrites these with the real client IP
+  if (isVercel) return header('x-vercel-forwarded-for') ?? header('x-real-ip') ?? req.ip ?? 'unknown'
+  // Local / other Node hosts: Express resolves req.ip using `trust proxy` (one hop)
   return req.ip || req.socket?.remoteAddress || 'unknown'
 }
 

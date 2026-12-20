@@ -548,6 +548,35 @@ export const crewAssignments = pgTable(
   (t) => [index('crew_assignments_employee_idx').on(t.employeeId, t.embarkDate), index('crew_assignments_vessel_idx').on(t.vesselId, t.embarkDate)],
 ).enableRLS()
 
+/**
+ * Crew rotation plan: a crew change scheduled for a future date. `joiningEmployeeId` empty = open slot (nobody lined up yet);
+ * `relievesId` = the stint of the seafarer being relieved. Completing it records the disembarkation and the new embarkation.
+ */
+export const crewRotations = pgTable(
+  'crew_rotations',
+  {
+    id: id(),
+    vesselId: uuid('vessel_id')
+      .notNull()
+      .references(() => vessels.id, { onDelete: 'restrict' }),
+    rank: text('rank').notNull(),
+    plannedDate: day('planned_date').notNull(),
+    port: text('port').notNull().default(''),
+    joiningEmployeeId: uuid('joining_employee_id').references((): AnyPgColumn => employees.id, { onDelete: 'set null' }),
+    relievesId: uuid('relieves_id').references(() => crewAssignments.id, { onDelete: 'set null' }),
+    status: text('status', { enum: ['planned', 'completed', 'cancelled'] })
+      .notNull()
+      .default('planned'),
+    /** The embarkation stint created when the change was completed */
+    stintId: uuid('stint_id').references(() => crewAssignments.id, { onDelete: 'set null' }),
+    remarks: text('remarks').notNull().default(''),
+    createdById: uuid('created_by_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index('crew_rotations_vessel_idx').on(t.vesselId, t.plannedDate), index('crew_rotations_status_idx').on(t.status, t.plannedDate)],
+).enableRLS()
+
 export const cadetStages = ['applicant', 'screening', 'accepted', 'onboard', 'completed', 'hired', 'dropped'] as const
 export type CadetStage = (typeof cadetStages)[number]
 
