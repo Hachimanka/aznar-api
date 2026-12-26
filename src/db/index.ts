@@ -77,8 +77,8 @@ export function connectDb(url: string) {
  * and schedules clean teardown via `waitUntil` so sockets are never reused across isolates/requests.
  */
 export async function runWithRequestDb<T>(url: string, fn: () => Promise<T>, waitUntil?: (p: Promise<unknown>) => void): Promise<T> {
-  // No forced TLS here: the Workers runtime rejects Supabase's privately-signed pooler certificate.
-  // Encrypt this hop with Cloudflare Hyperdrive instead (it verifies the database's TLS on our behalf).
+  // Connects to Cloudflare Hyperdrive's local proxy socket; Hyperdrive terminates TLS
+  // with Supabase (`--sslmode require`) and pools connections upstream.
   const client = postgres(url, {
     prepare: false,
     fetch_types: false,

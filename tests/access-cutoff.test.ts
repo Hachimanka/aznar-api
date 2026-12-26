@@ -88,4 +88,57 @@ describe('rate limiting', () => {
     const req = { headers: { 'cf-connecting-ip': '1.2.3.4', 'x-forwarded-for': '5.6.7.8' }, ip: '10.0.0.1', socket: {} } as never
     expect(clientIp(req)).toBe('10.0.0.1')
   })
+
+  it('enforces Cloudflare edge rate limits on POST /auth/* and preserves CORS on 429', async () => {
+    const { checkEdgeAuthRateLimit } = await import('../src/lib/edgeRateLimit.js')
+    const seen: string[] = []
+    const env = {
+      AUTH_LOGIN_LIMITER: {
+        async limit({ key }: { key: string }) {
+          seen.push(key)
+          return { success: false }
+        },
+      },
+      AUTH_RESET_LIMITER: {
+        async limit({ key }: { key: string }) {
+          seen.push(key)
+          return { success: false }
+        },
+      },
+    }
+    const origins = ['https://apay.aznar.app', 'https://azone.aznar.app']
+
+    // Blocked login returns 429 with CORS headers for allowed origin (including trailing slash)
+    const loginRes = await checkEdgeAuthRateLimit(
+      new Request('https://api.aznar.app/auth/login/', {
+        method: 'POST',
+        headers: { 'cf-connecting-ip': '203.0.113.10', origin: 'https://apay.aznar.app' },
+      }),
+      env,
+      origins,
+    )
+    expect(loginRes?.status).toBe(429)
+    expect(loginRes?.headers.get('access-control-allow-origin')).toBe('https://apay.aznar.app')
+    expect(loginRes?.headers.get('access-control-allow-credentials')).toBe('true')
+    expect(loginRes?.headers.get('retry-after')).toBe('60')
+    expect(await loginRes?.json()).toMatchObject({ message: expect.stringMatching(/too many sign-in attempts/i) })
+
+    // Blocked password-reset route uses reset limiter and omits CORS for untrusted origins
+    const resetRes = await checkEdgeAuthRateLimit(
+      new Request('https://api.aznar.app/auth/apay/forgot-password', {
+        method: 'POST',
+        headers: { 'cf-connecting-ip': '203.0.113.10', origin: 'https://evil.example' },
+      }),
+      env,
+      origins,
+    )
+    expect(resetRes?.status).toBe(429)
+    expect(resetRes?.headers.get('access-control-allow-origin')).toBeNull()
+
+    // Non-POST (e.g. CORS preflight) and non-auth routes pass through untouched
+    expect(await checkEdgeAuthRateLimit(new Request('https://api.aznar.app/auth/login', { method: 'OPTIONS' }), env, origins)).toBeNull()
+    expect(await checkEdgeAuthRateLimit(new Request('https://api.aznar.app/apay/employees', { method: 'POST' }), env, origins)).toBeNull()
+
+    expect(seen).toEqual(['login:203.0.113.10', 'reset:203.0.113.10'])
+  })
 })
