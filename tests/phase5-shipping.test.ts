@@ -53,6 +53,7 @@ describe('vessels and crew', () => {
     const on = await as('post', '/apay/crew', { employeeId: e.id, vesselId: v1, rank: 'Able Seaman', embarkDate: start, embarkPort: 'Cebu' })
     expect(on.status, JSON.stringify(on.body)).toBe(201)
     expect(on.body).toMatchObject({ aboard: true, vesselName: 'MV Aznar Star', days: 41 })
+    expect((await as('get', `/apay/employees/${e.id}`)).body.department).toBe('MV Aznar Star')
 
     // On one vessel at a time
     const clash = await as('post', '/apay/crew', { employeeId: e.id, vesselId: v2, rank: 'Able Seaman', embarkDate: addDays(start, 5) })
@@ -64,6 +65,7 @@ describe('vessels and crew', () => {
     expect(t.status, JSON.stringify(t.body)).toBe(200)
     expect(t.body.closed).toMatchObject({ disembarkDate: addDays(start, 20), disembarkReason: 'transfer', aboard: false })
     expect(t.body.next).toMatchObject({ vesselId: v2, rank: 'Bosun', embarkDate: addDays(start, 20), aboard: true })
+    expect((await as('get', `/apay/employees/${e.id}`)).body.department).toBe('MV Aznar Pearl')
 
     const history = (await as('get', `/apay/crew?employeeId=${e.id}`)).body
     expect(history.map((h: { vesselName: string }) => h.vesselName)).toEqual(['MV Aznar Pearl', 'MV Aznar Star'])
@@ -76,6 +78,111 @@ describe('vessels and crew', () => {
     expect(movement.rows.length).toBe(2)
     const manning = (await as('get', '/apay/reports/vessel-manning')).body
     expect(manning.rows.find((r: { vessel: string }) => r.vessel === 'MV Aznar Star')).toMatchObject({ complement: 3, aboard: 0, gap: 3 })
+  })
+
+  it('auto-syncs Fleet & Crew when creating or editing an employee with a vessel department', async () => {
+    const hireDate = addDays(manilaDate(), -5)
+    const created = await as('post', '/apay/employees', {
+      employeeNo: 'AZN-2026-8801',
+      firstName: 'Marco',
+      lastName: 'Santos',
+      email: 'marco.santos@aznar.com',
+      position: 'Able Seaman',
+      department: 'Manoling 1',
+      employmentType: 'Regular',
+      status: 'active',
+      monthlyBasic: '25000.00',
+      hireDate,
+      taxStatus: 'S',
+    })
+    expect(created.status, JSON.stringify(created.body)).toBe(201)
+    const empId = created.body.employee.id
+
+    // Automatically embarked on Manoling 1
+    let stints = (await as('get', `/apay/crew?employeeId=${empId}`)).body
+    expect(stints).toHaveLength(1)
+    expect(stints[0]).toMatchObject({ aboard: true, vesselName: 'Manoling 1', rank: 'Able Seaman', embarkDate: hireDate })
+
+    // Editing department to another vessel transfers their active stint
+    const profile = (await as('get', `/apay/employees/${empId}`)).body
+    const moved = await as('put', `/apay/employees/${empId}`, { ...profile, department: 'Manoling 5' })
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200)
+    stints = (await as('get', `/apay/crew?employeeId=${empId}`)).body
+    expect(stints.find((s: { vesselName: string }) => s.vesselName === 'Manoling 1')).toMatchObject({ aboard: false, disembarkReason: 'transfer' })
+    expect(stints.find((s: { vesselName: string }) => s.vesselName === 'Manoling 5')).toMatchObject({ aboard: true })
+
+    // Editing department to an office department closes their active vessel stint
+    const ashore = await as('put', `/apay/employees/${empId}`, { ...moved.body, department: 'Inventory' })
+    expect(ashore.status, JSON.stringify(ashore.body)).toBe(200)
+    stints = (await as('get', `/apay/crew?employeeId=${empId}`)).body
+    expect(stints.every((s: { aboard: boolean }) => !s.aboard)).toBe(true)
+  })
+
+  it('previews and deletes vessels with transfer or disembark crew handling', async () => {
+    // 1. Empty vessel deletes cleanly without force
+    const empty = (await as('post', '/apay/vessels', { name: 'MV Temp Empty' })).body
+    const emptyPreview = await as('get', `/apay/vessels/${empty.id}/delete-preview`)
+    expect(emptyPreview.status).toBe(200)
+    expect(emptyPreview.body).toMatchObject({ aboard: [], employeesInDepartment: [], pastStintsCount: 0, plannedRotationsCount: 0, cadetsCount: 0 })
+    const delEmpty = await as('delete', `/apay/vessels/${empty.id}`, {})
+    expect(delEmpty.status).toBe(200)
+    expect(delEmpty.body.deleted).toBe('MV Temp Empty')
+
+    // 2. Vessel with crew aboard, rotation, and cadet -> transfer to target vessel
+    const src = (await as('post', '/apay/vessels', { name: 'MV Retiring One' })).body
+    const dst = (await as('post', '/apay/vessels', { name: 'MV Replacement One' })).body
+    const hireDate = addDays(manilaDate(), -10)
+    const emp = (
+      await as('post', '/apay/employees', {
+        employeeNo: 'AZN-2026-8802',
+        firstName: 'Toby',
+        lastName: 'Cruz',
+        email: 'toby.cruz@aznar.com',
+        position: 'Oiler',
+        department: 'MV Retiring One',
+        employmentType: 'Regular',
+        status: 'active',
+        monthlyBasic: '24000.00',
+        hireDate,
+        taxStatus: 'S',
+      })
+    ).body.employee
+    await as('post', '/apay/rotations', { vesselId: src.id, rank: 'Oiler', plannedDate: addDays(manilaDate(), 15) })
+    const cadet = (await as('post', '/apay/cadets', { firstName: 'Nico', lastName: 'Reyes', vesselId: src.id })).body
+
+    const preview = (await as('get', `/apay/vessels/${src.id}/delete-preview`)).body
+    expect(preview.aboard).toHaveLength(1)
+    expect(preview.aboard[0]).toMatchObject({ employeeId: emp.id, rank: 'Oiler' })
+    expect(preview.employeesInDepartment).toHaveLength(1)
+    expect(preview.plannedRotationsCount).toBe(1)
+    expect(preview.cadetsCount).toBe(1)
+
+    // Refuses without force
+    expect((await as('delete', `/apay/vessels/${src.id}`, { crewAction: 'transfer', targetVesselId: dst.id })).status).toBe(409)
+    // Refuses transfer to self
+    expect((await as('delete', `/apay/vessels/${src.id}`, { crewAction: 'transfer', targetVesselId: src.id, force: true })).status).toBe(400)
+
+    const transferred = await as('delete', `/apay/vessels/${src.id}`, { crewAction: 'transfer', targetVesselId: dst.id, force: true })
+    expect(transferred.status, JSON.stringify(transferred.body)).toBe(200)
+    expect(transferred.body).toMatchObject({ deleted: 'MV Retiring One', transferredCrew: 1, reassignedEmployees: 1, removedRotations: 1, detachedCadets: 1 })
+
+    // Crew moved to replacement vessel, employee department updated, cadet detached
+    const empAfter = (await as('get', `/apay/employees/${emp.id}`)).body
+    expect(empAfter.department).toBe('MV Replacement One')
+    const stintsAfter = (await as('get', `/apay/crew?employeeId=${emp.id}`)).body
+    expect(stintsAfter).toHaveLength(1)
+    expect(stintsAfter[0]).toMatchObject({ aboard: true, vesselId: dst.id, embarkDate: hireDate })
+    const cadetsAfter = (await as('get', '/apay/cadets')).body
+    expect(cadetsAfter.find((c: { id: string }) => c.id === cadet.id).vesselId).toBeNull()
+
+    // 3. Disembark & reassign ashore
+    // Requires fallbackDepartment because emp's department is MV Replacement One
+    expect((await as('delete', `/apay/vessels/${dst.id}`, { crewAction: 'disembark', force: true })).status).toBe(400)
+    const disembarked = await as('delete', `/apay/vessels/${dst.id}`, { crewAction: 'disembark', fallbackDepartment: 'Inventory', force: true })
+    expect(disembarked.status, JSON.stringify(disembarked.body)).toBe(200)
+    expect(disembarked.body).toMatchObject({ deleted: 'MV Replacement One', disembarkedCrew: 1, reassignedEmployees: 1 })
+    expect((await as('get', `/apay/employees/${emp.id}`)).body.department).toBe('Inventory')
+    expect((await as('get', `/apay/crew?employeeId=${emp.id}`)).body).toHaveLength(0)
   })
 })
 

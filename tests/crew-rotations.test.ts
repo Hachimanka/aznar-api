@@ -68,6 +68,7 @@ describe('crew rotation plan', () => {
     expect(aStints[0]).toMatchObject({ aboard: false, disembarkDate: today, disembarkReason: 'end_of_contract' })
     const bStints = (await as('get', `/apay/crew?employeeId=${b.id}`)).body
     expect(bStints[0]).toMatchObject({ aboard: true, vesselId: v1, rank: 'Oiler', embarkPort: 'Cebu' })
+    expect((await as('get', `/apay/employees/${b.id}`)).body.department).toBe('MV Rotation One')
 
     // Completed changes stay on the record
     expect((await as('post', `/apay/rotations/${r.id}/cancel`)).status).toBe(409)

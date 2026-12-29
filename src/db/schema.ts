@@ -26,6 +26,15 @@ const employeeRef = () =>
 
 export const approvalStatus = ['pending', 'approved', 'rejected'] as const
 
+/**
+ * Default companies seeded on first boot (matching FleetWatch's initial OwnerCodes).
+ * Additional companies can be added dynamically at runtime in APAY and are stored in `settings['companies']`.
+ */
+export const defaultCompanies = ['ASC', 'EBASCO', 'TSTI'] as const
+export const companies = defaultCompanies
+export type Company = string
+const companyCol = () => text('company').notNull().default('ASC')
+
 /** Where a punch was made: degrees, accuracy in metres, and distance from the nearest allowed site (if any are set) */
 export type GeoPoint = { lat: number; lng: number; accuracy: number; site?: string; distance?: number; outside?: boolean }
 
@@ -36,6 +45,8 @@ export const employees = pgTable(
   {
     id: id(),
     employeeNo: text('employee_no').notNull().unique(),
+    /** Employer of record. Moving someone to another company is a transfer (logged in their movement history). */
+    company: companyCol(),
     firstName: text('first_name').notNull(),
     lastName: text('last_name').notNull(),
     email: text('email').notNull(),
@@ -105,7 +116,7 @@ export const employees = pgTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [index('employees_department_idx').on(t.department), index('employees_status_idx').on(t.status)],
+  (t) => [index('employees_department_idx').on(t.department), index('employees_status_idx').on(t.status), index('employees_company_idx').on(t.company)],
 ).enableRLS()
 
 /* ------------------------------ Shifts & holidays ------------------------------ */
@@ -337,10 +348,14 @@ export const adjustments = pgTable(
 
 export const periodStatus = ['draft', 'computed', 'review', 'approved', 'released'] as const
 
-export const payrollPeriods = pgTable('payroll_periods', {
+export const payrollPeriods = pgTable(
+  'payroll_periods',
+  {
   id: id(),
+  /** Each company runs its own payroll: one period per company per cut-off */
+  company: companyCol(),
   startDate: day('start_date').notNull(),
-  endDate: day('end_date').notNull().unique(),
+  endDate: day('end_date').notNull(),
   label: text('label').notNull(),
   payDate: day('pay_date').notNull(),
   status: text('status', { enum: periodStatus }).notNull().default('draft'),
@@ -356,7 +371,9 @@ export const payrollPeriods = pgTable('payroll_periods', {
   releasedAt: instant('released_at'),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}).enableRLS()
+  },
+  (t) => [uniqueIndex('payroll_periods_company_end_uq').on(t.company, t.endDate)],
+).enableRLS()
 
 /** A payslip earning/deduction. `adjustmentId` ties a deduction to its loan (lines computed before Phase 3 match by label). */
 export type LineItem = {
@@ -504,6 +521,9 @@ export const vesselTypes = ['roro', 'passenger', 'cargo', 'container', 'tanker',
 export const vessels = pgTable('vessels', {
   id: id(),
   name: text('name').notNull().unique(),
+  /** Registered owner (FleetWatch's vessel owner) */
+  company: companyCol(),
+
   imoNo: text('imo_no').notNull().default(''),
   type: text('type', { enum: vesselTypes }).notNull().default('other'),
   flag: text('flag').notNull().default('Philippines'),
@@ -586,6 +606,8 @@ export type CadetStage = (typeof cadetStages)[number]
  */
 export const cadets = pgTable('cadets', {
   id: id(),
+  company: companyCol(),
+
   firstName: text('first_name').notNull(),
   middleName: text('middle_name').notNull().default(''),
   lastName: text('last_name').notNull(),
@@ -658,6 +680,9 @@ export const announcements = pgTable(
   'announcements',
   {
     id: id(),
+    /** null = every company's employees */
+    company: text('company'),
+
     category: text('category', { enum: ['HR', 'General', 'Policy', 'Event'] }).notNull(),
     title: text('title').notNull(),
     body: text('body').notNull(),
@@ -726,6 +751,8 @@ export const auditLog = pgTable(
     actorId: uuid('actor_id').references(() => users.id, { onDelete: 'set null' }),
     action: text('action').notNull(),
     target: text('target').notNull().default(''),
+    /** The company APAY was working in; null = not company-specific (e.g. an account's own password change) */
+    company: text('company'),
     createdAt: createdAt(),
   },
   (t) => [index('audit_created_idx').on(t.createdAt)],
@@ -819,6 +846,8 @@ export const applicants = pgTable(
   'applicants',
   {
     id: id(),
+    company: companyCol(),
+
     firstName: text('first_name').notNull(),
     middleName: text('middle_name').notNull().default(''),
     lastName: text('last_name').notNull(),
@@ -846,4 +875,71 @@ export const applicants = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [index('applicants_stage_idx').on(t.stage)],
+).enableRLS()
+
+/* --------------------------------- Trainees --------------------------------- */
+
+export const traineeKinds = ['apprentice', 'ojt'] as const
+export type TraineeKind = (typeof traineeKinds)[number]
+export const traineeStatuses = ['ongoing', 'completed', 'withdrawn'] as const
+export const traineeDayStatuses = ['present', 'absent', 'excused'] as const
+
+/**
+ * Apprentices (TESDA) and interns / OJT students. They aren't employees: no payroll, no AZONE account —
+ * HR keeps their profile and daily attendance on the Trainees page.
+ */
+export const trainees = pgTable(
+  'trainees',
+  {
+    id: id(),
+    company: companyCol(),
+
+    kind: text('kind', { enum: traineeKinds }).notNull(),
+    firstName: text('first_name').notNull(),
+    middleName: text('middle_name').notNull().default(''),
+    lastName: text('last_name').notNull(),
+    email: text('email').notNull().default(''),
+    phone: text('phone').notNull().default(''),
+    department: text('department').notNull().default(''),
+    supervisor: text('supervisor').notNull().default(''),
+    startDate: day('start_date').notNull(),
+    endDate: day('end_date'),
+    status: text('status', { enum: traineeStatuses }).notNull().default('ongoing'),
+    /** Apprentice: trade / qualification and the TESDA apprenticeship agreement number */
+    trade: text('trade').notNull().default(''),
+    agreementNo: text('agreement_no').notNull().default(''),
+    /** OJT: school, course and the school's coordinator */
+    school: text('school').notNull().default(''),
+    course: text('course').notNull().default(''),
+    coordinator: text('coordinator').notNull().default(''),
+    coordinatorContact: text('coordinator_contact').notNull().default(''),
+    /** Hours the program requires (OJT practicum hours); null = no target */
+    requiredHours: integer('required_hours'),
+    remarks: text('remarks').notNull().default(''),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index('trainees_kind_idx').on(t.kind, t.status)],
+).enableRLS()
+
+/** One trainee's day, entered by HR. Times are Manila 'HH:mm'; `minutes` is the time rendered (breaks excluded). */
+export const traineeAttendance = pgTable(
+  'trainee_attendance',
+  {
+    id: id(),
+    traineeId: uuid('trainee_id')
+      .notNull()
+      .references(() => trainees.id, { onDelete: 'cascade' }),
+    date: day('date').notNull(),
+    status: text('status', { enum: traineeDayStatuses }).notNull().default('present'),
+    timeIn: text('time_in'),
+    breakOut: text('break_out'),
+    breakIn: text('break_in'),
+    timeOut: text('time_out'),
+    minutes: integer('minutes').notNull().default(0),
+    remarks: text('remarks').notNull().default(''),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [uniqueIndex('trainee_attendance_day_idx').on(t.traineeId, t.date)],
 ).enableRLS()

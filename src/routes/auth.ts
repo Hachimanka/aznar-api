@@ -7,6 +7,8 @@ import { db } from '../db/index.js'
 import { auditLog, employees, passwordResetRequests, users } from '../db/schema.js'
 import { HttpError, forbidden, handler, parse } from '../lib/http.js'
 import { canUseApay, permissionsOf, roleLabels, staffRoles, type StaffRole } from '../lib/permissions.js'
+import { companiesOf } from '../lib/company.js'
+import { loadCompanies } from '../services/companies.js'
 import { loadRoleMatrix } from '../services/roles.js'
 import { signToken } from '../middleware/auth.js'
 import { getAvatar } from '../services/core.js'
@@ -50,7 +52,7 @@ authRouter.post(
     const touch = () => db().update(users).set({ lastLoginAt: new Date() }).where(eq(users.id, user.id))
 
     if (app === 'apay') {
-      await loadRoleMatrix()
+      await Promise.all([loadCompanies(), loadRoleMatrix()])
       if (!staffRoles.includes(user.role as StaffRole) || !canUseApay(user.role)) throw forbidden('Your account has no access to APAY. Ask HR to grant it.')
       await touch()
       return {
@@ -65,6 +67,8 @@ authRouter.post(
           title: user.title || roleLabels[user.role as StaffRole],
           // What this account may do (the APAY menu and buttons follow it)
           permissions: permissionsOf(user.role),
+          // Companies the account may open (the picker after sign-in)
+          companies: companiesOf(user.role),
         },
       }
     }

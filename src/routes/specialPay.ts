@@ -10,6 +10,7 @@ import { money } from '../lib/money.js'
 import { dailyRate, thirteenthMonth } from '../lib/payroll.js'
 import { auth, requirePermission } from '../middleware/auth.js'
 import { audit, notify } from '../services/core.js'
+import { companyOf } from '../lib/company.js'
 import { reopenForAttendance } from '../services/payroll.js'
 import { leaveBalancesFor } from '../services/leaveBalances.js'
 import { yearToDate } from '../services/yearToDate.js'
@@ -76,7 +77,10 @@ specialPayRouter.post(
     const a = auth(req)
     await db().transaction(async (tx) => {
       const period = await reopenForAttendance(periodId, tx)
-      const [emp] = await tx.select().from(employees).where(eq(employees.id, input.employeeId))
+      const [emp] = await tx
+        .select()
+        .from(employees)
+        .where(and(eq(employees.id, input.employeeId), eq(employees.company, period.company)))
       if (!emp) throw notFound('Employee')
       if (input.kind === 'leave_conversion') {
         const vl = (await leaveBalancesFor([emp.id], period.endDate.slice(0, 4), tx)).get(emp.id)!.find((b) => b.type === 'vacation')!
@@ -133,7 +137,7 @@ specialPayRouter.post(
       const staff = await tx
         .select({ id: employees.id })
         .from(employees)
-        .where(and(ne(employees.status, 'resigned'), employeeIds ? inArray(employees.id, employeeIds) : undefined))
+        .where(and(eq(employees.company, period.company), ne(employees.status, 'resigned'), employeeIds ? inArray(employees.id, employeeIds) : undefined))
       const balances = await leaveBalancesFor(
         staff.map((s) => s.id),
         period.endDate.slice(0, 4),
@@ -161,7 +165,7 @@ specialPayRouter.get(
   '/thirteenth-month',
   handler(async (req) => {
     const { year } = parse(z.object({ year: z.string().regex(/^\d{4}$/).default(manilaDate().slice(0, 4)) }), req.query)
-    const staff = await db().select().from(employees)
+    const staff = await db().select().from(employees).where(eq(employees.company, companyOf(req)))
     const ytd = await yearToDate(
       staff.map((e) => e.id),
       year,
@@ -207,11 +211,12 @@ const finalPayView = (f: typeof finalPays.$inferSelect) => ({
 
 specialPayRouter.get(
   '/final-pays',
-  handler(async () => {
+  handler(async (req) => {
     const rows = await db()
       .select({ f: finalPays, firstName: employees.firstName, lastName: employees.lastName, department: employees.department })
       .from(finalPays)
       .innerJoin(employees, eq(employees.id, finalPays.employeeId))
+      .where(eq(employees.company, companyOf(req)))
     return rows.map(({ f, firstName, lastName, department }) => ({ ...finalPayView(f), employeeName: `${firstName} ${lastName}`, department }))
   }),
 )

@@ -1,7 +1,7 @@
 import { and, asc, between, eq, gte, inArray, lte, ne } from 'drizzle-orm'
 import { db, type Exec } from '../db/index.js'
-import { attendance, attendanceOverrides, employees, leaves, overtime, payrollPeriods } from '../db/schema.js'
-import { eachDay, manilaDate, manilaInstant, manilaMinutes } from '../lib/dates.js'
+import { attendance, attendanceOverrides, employees, holidays as holidaysTable, leaves, overtime, payrollPeriods, type Company } from '../db/schema.js'
+import { eachDay, lastDayOfMonth, manilaDate, manilaInstant, manilaMinutes } from '../lib/dates.js'
 import { HOURS_PER_DAY, type DayType, type OvertimeKind } from '../lib/payroll.js'
 import { getPayrollSettings } from './core.js'
 import { dayType, employeeShifts, getHolidays, isRestDay, isWorkday, nightHours, type Shift } from './schedule.js'
@@ -293,13 +293,13 @@ export type DailyStatus = DayStatus | 'pending'
 const weekendOf = (date: string) => [0, 6].includes(new Date(`${date}T00:00:00Z`).getUTCDay())
 
 /** Every active employee's time record for one day, with the status payroll will see. */
-export async function dailyAttendance(date: string, q: Exec = db()) {
+export async function dailyAttendance(date: string, company: Company, q: Exec = db()) {
   const today = manilaDate()
   const [staff, records, approved, holidays, settings] = await Promise.all([
     q
       .select()
       .from(employees)
-      .where(and(ne(employees.status, 'resigned'), lte(employees.hireDate, date)))
+      .where(and(eq(employees.company, company), ne(employees.status, 'resigned'), lte(employees.hireDate, date)))
       .orderBy(asc(employees.lastName)),
     q.select().from(attendance).where(eq(attendance.date, date)),
     q
@@ -309,7 +309,10 @@ export async function dailyAttendance(date: string, q: Exec = db()) {
     getHolidays(q),
     getPayrollSettings(q),
   ])
-  const [period] = await q.select().from(payrollPeriods).where(and(lte(payrollPeriods.startDate, date), gte(payrollPeriods.endDate, date)))
+  const [period] = await q
+    .select()
+    .from(payrollPeriods)
+    .where(and(eq(payrollPeriods.company, company), lte(payrollPeriods.startDate, date), gte(payrollPeriods.endDate, date)))
   const overridden = period
     ? new Set((await q.select({ id: attendanceOverrides.employeeId }).from(attendanceOverrides).where(eq(attendanceOverrides.periodId, period.id))).map((o) => o.id))
     : new Set<string>()
@@ -380,5 +383,268 @@ export async function dailyAttendance(date: string, q: Exec = db()) {
         nightHours: r ? nightHours(date, r) : 0,
       }
     }),
+  }
+}
+
+/* ------------------------ Single-employee monthly calendar & DTR ------------------------ */
+
+export type EmployeeMonthDayStatus =
+  | 'present'
+  | 'late'
+  | 'partial'
+  | 'absent'
+  | 'incomplete'
+  | 'leave'
+  | 'ob'
+  | 'holiday'
+  | 'rest'
+  | 'upcoming'
+
+export type DutyWindow = 'full' | 'am' | 'pm' | 'short' | null
+
+const lockedPeriodStatuses = new Set(['review', 'approved', 'released'])
+
+function shiftSpanMinutes(shift: Pick<Shift, 'startMinutes' | 'endMinutes'>) {
+  return (shift.endMinutes - shift.startMinutes + 1440) % 1440 || 8 * 60
+}
+
+/**
+ * Rendered hours for the monthly calendar view. Only deducts the default shift break when the span
+ * exceeds 5 hours and no explicit break punches were recorded — so a 08:00–12:00 partial duty reads 4.0h, not 3.0h.
+ */
+function calendarHoursWorked(r: AttendanceRecord, defaultBreakMinutes: number) {
+  if (!r.timeIn || !r.timeOut) return 0
+  const spanMs = r.timeOut.getTime() - r.timeIn.getTime()
+  const breakMs =
+    r.breakOut && r.breakIn
+      ? Math.max(0, r.breakIn.getTime() - r.breakOut.getTime())
+      : spanMs > 5 * 60 * 60 * 1000
+        ? defaultBreakMinutes * 60 * 1000
+        : 0
+  return Math.max(0, Math.round(((spanMs - breakMs) / 36e5) * 10) / 10)
+}
+
+/**
+ * Full 1-month attendance & DTR breakdown for a single employee (used by APAY single-employee page
+ * and AZONE employee self-service calendar). Distinguishes full duty, late, partial duty (not full day),
+ * missing punch, absent, leave, official business, holiday, rest day, and upcoming workdays.
+ */
+export async function employeeMonthlyAttendance(
+  employeeId: string,
+  month: string,
+  opts: { company?: Company; includeSalary?: boolean } = {},
+  q: Exec = db(),
+) {
+  const [y, m] = month.split('-').map(Number)
+  const start = `${month}-01`
+  const end = `${month}-${String(lastDayOfMonth(y, m)).padStart(2, '0')}`
+  const today = manilaDate()
+
+  const empWhere = opts.company ? and(eq(employees.id, employeeId), eq(employees.company, opts.company)) : eq(employees.id, employeeId)
+  const [emp] = await q.select().from(employees).where(empWhere)
+  if (!emp) return null
+
+  const [records, approvedLeaves, approvedOt, holidayRows, periods, settings] = await Promise.all([
+    q
+      .select()
+      .from(attendance)
+      .where(and(eq(attendance.employeeId, employeeId), between(attendance.date, start, end))),
+    q
+      .select()
+      .from(leaves)
+      .where(and(eq(leaves.employeeId, employeeId), eq(leaves.status, 'approved'), overlapping(start, end))),
+    q
+      .select()
+      .from(overtime)
+      .where(and(eq(overtime.employeeId, employeeId), eq(overtime.status, 'approved'), between(overtime.date, start, end))),
+    q.select().from(holidaysTable).where(between(holidaysTable.date, start, end)),
+    q
+      .select()
+      .from(payrollPeriods)
+      .where(and(eq(payrollPeriods.company, emp.company), lte(payrollPeriods.startDate, end), gte(payrollPeriods.endDate, start)))
+      .orderBy(asc(payrollPeriods.startDate)),
+    getPayrollSettings(q),
+  ])
+
+  const shift = (await employeeShifts([employeeId], q, settings)).get(employeeId)!
+  const obSet = (await officialBusinessDays([employeeId], start, end, q)).get(employeeId) ?? new Set<string>()
+  const byDate = new Map(records.map((r) => [r.date, r]))
+  const holidayByDate = new Map(holidayRows.map((h) => [h.date, h]))
+  const holidayTypeMap = new Map(holidayRows.map((h) => [h.date, h.type]))
+  const otByDate = new Map<string, number>()
+  for (const o of approvedOt) otByDate.set(o.date, Math.round(((otByDate.get(o.date) ?? 0) + o.hours) * 100) / 100)
+
+  const span = shiftSpanMinutes(shift)
+  const netHours = Math.max(1, Math.round(((span - shift.breakMinutes) / 60) * 10) / 10)
+  // A workday is marked 'partial' (not full day duty) when the employee clocked in & out but worked
+  // more than 1.5 hours short of their scheduled net shift (e.g., < 6.5h on an 8h shift).
+  const partialThreshold = Math.max(1, netHours - 1.5)
+  const midpoint = shift.startMinutes + Math.round(span / 2)
+  const clock = (mins: number) => `${String(Math.floor(mins / 60) % 24).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`
+
+  const days = eachDay(start, end).map((date) => {
+    const r = byDate.get(date)
+    const h = holidayByDate.get(date) ?? null
+    const rest = isRestDay(date, shift)
+    const workday = !h && !rest
+    const beforeHire = date < emp.hireDate
+    const leave = approvedLeaves.find((l) => l.startDate <= date && date <= l.endDate) ?? null
+    const onOb = workday && obSet.has(date)
+    const hrs = r ? calendarHoursWorked(r, shift.breakMinutes) : 0
+    const late = r?.timeIn && workday && !onOb ? lateMinutes(r.timeIn, shift.startMinutes, settings.graceMinutes) : 0
+    const under = r?.timeIn && workday && !onOb ? undertimeMinutes(date, r.timeOut, shift) : 0
+    const period = periods.find((p) => p.startDate <= date && date <= p.endDate) ?? null
+    const locked = !!period && lockedPeriodStatuses.has(period.status)
+
+    let status: EmployeeMonthDayStatus
+    let dutyWindow: DutyWindow = null
+
+    if (beforeHire) {
+      status = 'rest'
+    } else if (h) {
+      status = 'holiday'
+      if (r?.timeIn && r.timeOut) dutyWindow = hrs < partialThreshold ? 'short' : 'full'
+    } else if (rest) {
+      status = 'rest'
+      if (r?.timeIn && r.timeOut) dutyWindow = hrs < partialThreshold ? 'short' : 'full'
+    } else if (onOb) {
+      status = 'ob'
+      dutyWindow = 'full'
+    } else if (leave) {
+      status = 'leave'
+    } else if (r?.timeIn) {
+      if (!r.timeOut && date < today) {
+        status = 'incomplete'
+      } else if (r.timeOut && hrs < partialThreshold) {
+        status = 'partial'
+        const inM = manilaMinutes(r.timeIn)
+        const outM = manilaMinutes(r.timeOut)
+        if (outM <= midpoint + 60 && inM < midpoint) dutyWindow = 'am'
+        else if (inM >= midpoint - 60) dutyWindow = 'pm'
+        else dutyWindow = 'short'
+      } else if (late > 0) {
+        status = 'late'
+        dutyWindow = 'full'
+      } else {
+        status = 'present'
+        dutyWindow = 'full'
+      }
+    } else if (date >= today) {
+      status = 'upcoming'
+    } else {
+      status = 'absent'
+    }
+
+    return {
+      date,
+      status,
+      dutyWindow,
+      timeIn: manilaClock(r?.timeIn ?? null),
+      breakOut: manilaClock(r?.breakOut ?? null),
+      breakIn: manilaClock(r?.breakIn ?? null),
+      timeOut: manilaClock(r?.timeOut ?? null),
+      timeInIso: r?.timeIn?.toISOString() ?? null,
+      breakOutIso: r?.breakOut?.toISOString() ?? null,
+      breakInIso: r?.breakIn?.toISOString() ?? null,
+      timeOutIso: r?.timeOut?.toISOString() ?? null,
+      hoursWorked: onOb && !r ? netHours : hrs,
+      lateMinutes: late,
+      undertimeMinutes: under,
+      overtimeHours: otByDate.get(date) ?? 0,
+      nightHours: r ? nightHours(date, r) : 0,
+      source: r?.source ?? null,
+      geo: r?.geo ?? null,
+      leaveType: leave?.type ?? null,
+      leavePaid: leave ? leave.paid : null,
+      holidayName: h?.name ?? null,
+      holidayType: h?.type ?? null,
+      officialBusiness: onOb,
+      beforeHire,
+      locked,
+      periodLabel: period?.label ?? null,
+      periodStatus: period?.status ?? null,
+    }
+  })
+
+  const totalWorkingDays = eachDay(start, end).filter((d) => d >= emp.hireDate && isWorkday(d, shift, holidayTypeMap)).length
+  const elapsedWorkdays = days.filter(
+    (d) => !d.beforeHire && d.status !== 'rest' && d.status !== 'holiday' && d.status !== 'upcoming',
+  ).length
+  const presentDays = days.filter((d) => d.status === 'present' || d.status === 'late' || d.status === 'ob').length
+  const partialDays = days.filter((d) => d.status === 'partial').length
+  const lateDays = days.filter((d) => d.status === 'late').length
+  const absentDays = days.filter((d) => d.status === 'absent').length
+  const incompleteDays = days.filter((d) => d.status === 'incomplete').length
+  const leaveDays = days.filter((d) => d.status === 'leave').length
+  const paidLeaveDays = days.filter((d) => d.status === 'leave' && d.leavePaid).length
+  const unpaidLeaveDays = days.filter((d) => d.status === 'leave' && d.leavePaid === false).length
+  const obDays = days.filter((d) => d.status === 'ob').length
+  const lateMinutesTotal = days.reduce((s, d) => s + d.lateMinutes, 0)
+  const undertimeMinutesTotal = days.reduce((s, d) => s + d.undertimeMinutes, 0)
+  const overtimeHoursTotal = Math.round(days.reduce((s, d) => s + d.overtimeHours, 0) * 100) / 100
+  const totalHoursWorked = Math.round(days.reduce((s, d) => s + d.hoursWorked, 0) * 10) / 10
+  // Credit partial days proportionally (actual hours / net shift hours, capped at 0.9) for the summary rate
+  const partialCredit = days
+    .filter((d) => d.status === 'partial')
+    .reduce((s, d) => s + Math.min(0.9, d.hoursWorked / netHours), 0)
+  const attendanceRate = elapsedWorkdays > 0 ? Math.min(100, Math.round(((presentDays + partialCredit) / elapsedWorkdays) * 100)) : null
+
+  return {
+    month,
+    today,
+    employee: {
+      id: emp.id,
+      employeeNo: emp.employeeNo,
+      fullName: `${emp.firstName} ${emp.lastName}`,
+      position: emp.position,
+      department: emp.department,
+      employmentType: emp.employmentType,
+      status: emp.status,
+      workSchedule: emp.workSchedule,
+      payBasis: emp.payBasis,
+      ...(opts.includeSalary ? { monthlyBasic: emp.monthlyBasic } : {}),
+    },
+    shift: {
+      code: shift.code,
+      name: shift.name,
+      startMinutes: shift.startMinutes,
+      endMinutes: shift.endMinutes,
+      breakMinutes: shift.breakMinutes,
+      restDays: shift.restDays,
+      netHours,
+      regular: {
+        timeIn: clock(shift.startMinutes),
+        breakOut: clock(shift.startMinutes + 4 * 60),
+        breakIn: clock(shift.startMinutes + 4 * 60 + shift.breakMinutes),
+        timeOut: clock(shift.endMinutes),
+      },
+    },
+    periods: periods.map((p) => ({
+      id: p.id,
+      label: p.label,
+      start: p.startDate,
+      end: p.endDate,
+      status: p.status,
+      locked: lockedPeriodStatuses.has(p.status),
+    })),
+    summary: {
+      workingDays: elapsedWorkdays,
+      totalWorkingDays,
+      presentDays,
+      partialDays,
+      lateDays,
+      lateMinutes: lateMinutesTotal,
+      undertimeMinutes: undertimeMinutesTotal,
+      absentDays,
+      incompleteDays,
+      leaveDays,
+      paidLeaveDays,
+      unpaidLeaveDays,
+      obDays,
+      overtimeHours: overtimeHoursTotal,
+      totalHoursWorked,
+      attendanceRate,
+    },
+    days,
   }
 }

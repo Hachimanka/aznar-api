@@ -1,7 +1,7 @@
 import { Decimal } from 'decimal.js'
 import { and, eq, gte, inArray, lte } from 'drizzle-orm'
 import { db } from '../db/index.js'
-import { adjustments, cadets, crewAssignments, employeeAvatars, employees, leaves, overtime, payrollLines, payrollPeriods, vessels, type LineItem } from '../db/schema.js'
+import { adjustments, cadets, crewAssignments, employeeAvatars, employees, leaves, overtime, payrollLines, payrollPeriods, vessels, type Company, type LineItem } from '../db/schema.js'
 import { currentCrew, licenses, stintDays } from './shipping.js'
 import { addDays, manilaDate } from '../lib/dates.js'
 import { badRequest } from '../lib/http.js'
@@ -10,6 +10,7 @@ import { annualIncomeTax, sssMsc } from '../lib/payroll.js'
 import { periodAttendance } from './attendance.js'
 import { leaveBalancesFor } from './leaveBalances.js'
 import { yearToDate } from './yearToDate.js'
+import { getCompanyProfile } from './core.js'
 
 /**
  * Phase 4 reports (checklist #52–70). Every report has the same shape so APAY can show any of them as a table and
@@ -29,7 +30,7 @@ export type Report = {
   totals?: Record<string, Cell>
   notes?: string[]
 }
-export type ReportParams = { year: string; month: string; from: string; to: string }
+export type ReportParams = { year: string; month: string; from: string; to: string; company: Company }
 
 type Emp = typeof employees.$inferSelect
 const fullName = (e: Pick<Emp, 'firstName' | 'lastName'>) => `${e.firstName} ${e.lastName}`
@@ -65,9 +66,9 @@ const employedOn = (e: Emp, day: string) => e.hireDate <= day && (!e.separationD
 
 /* ----------------------------------- Workforce ----------------------------------- */
 
-async function demographics(): Promise<Report> {
+async function demographics(p: ReportParams): Promise<Report> {
   const asOf = manilaDate()
-  const staff = (await db().select().from(employees)).filter((e) => e.status !== 'resigned')
+  const staff = (await db().select().from(employees).where(eq(employees.company, p.company))).filter((e) => e.status !== 'resigned')
   const dims: [string, (e: Emp) => string][] = [
     ['Department', (e) => e.department || 'Not set'],
     ['Gender', (e) => (e.gender ? e.gender[0].toUpperCase() + e.gender.slice(1) : 'Not set')],
@@ -98,11 +99,12 @@ async function demographics(): Promise<Report> {
   }
 }
 
-async function orgChart(): Promise<Report> {
+async function orgChart(p: ReportParams): Promise<Report> {
   const joined = await db()
     .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
     .from(employees)
     .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
+    .where(eq(employees.company, p.company))
   const staff = joined.filter(({ e }) => e.status !== 'resigned')
   const byName = new Map(staff.map(({ e }) => [fullName(e).toLowerCase(), e]))
   const rows = staff
@@ -145,7 +147,7 @@ async function orgChart(): Promise<Report> {
 }
 
 async function attrition(p: ReportParams): Promise<Report> {
-  const staff = await db().select().from(employees)
+  const staff = await db().select().from(employees).where(eq(employees.company, p.company))
   const rows: Record<string, Cell>[] = []
   let hiresTotal = 0
   let sepTotal = 0
@@ -192,12 +194,13 @@ async function attrition(p: ReportParams): Promise<Report> {
   }
 }
 
-async function employeeProfile(): Promise<Report> {
+async function employeeProfile(p: ReportParams): Promise<Report> {
   const asOf = manilaDate()
   const joined = await db()
     .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
     .from(employees)
     .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
+    .where(eq(employees.company, p.company))
   return {
     key: 'employee-profile',
     title: 'Employee profile',
@@ -256,12 +259,13 @@ async function employeeProfile(): Promise<Report> {
   }
 }
 
-async function tenure(): Promise<Report> {
+async function tenure(p: ReportParams): Promise<Report> {
   const asOf = manilaDate()
   const joined = await db()
     .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
     .from(employees)
     .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
+    .where(eq(employees.company, p.company))
   const staff = joined.filter(({ e }) => e.status !== 'resigned')
   const rows = staff
     .map(({ e, avatarAt }) => {
@@ -305,7 +309,7 @@ async function tenure(): Promise<Report> {
 async function attendanceRange(p: ReportParams) {
   if (p.from > p.to) throw badRequest('“From” must be on or before “To”')
   if ((Date.parse(p.to) - Date.parse(p.from)) / 864e5 > 370) throw badRequest('Use a range of at most a year')
-  const staff = (await db().select().from(employees)).filter((e) => e.hireDate <= p.to && (e.status !== 'resigned' || (e.separationDate && e.separationDate >= p.from)))
+  const staff = (await db().select().from(employees).where(eq(employees.company, p.company))).filter((e) => e.hireDate <= p.to && (e.status !== 'resigned' || (e.separationDate && e.separationDate >= p.from)))
   const summary = await periodAttendance(
     staff.map((e) => e.id),
     p.from,
@@ -410,7 +414,7 @@ async function tardiness(p: ReportParams): Promise<Report> {
 }
 
 async function leaveMonitoring(p: ReportParams): Promise<Report> {
-  const staff = (await db().select().from(employees)).filter((e) => e.status !== 'resigned')
+  const staff = (await db().select().from(employees).where(eq(employees.company, p.company))).filter((e) => e.status !== 'resigned')
   const [balances, taken] = await Promise.all([
     leaveBalancesFor(
       staff.map((e) => e.id),
@@ -419,7 +423,13 @@ async function leaveMonitoring(p: ReportParams): Promise<Report> {
     db()
       .select()
       .from(leaves)
-      .where(and(gte(leaves.startDate, `${p.year}-01-01`), lte(leaves.startDate, `${p.year}-12-31`))),
+      .where(
+        and(
+          gte(leaves.startDate, `${p.year}-01-01`),
+          lte(leaves.startDate, `${p.year}-12-31`),
+          inArray(leaves.employeeId, db().select({ id: employees.id }).from(employees).where(eq(employees.company, p.company))),
+        ),
+      ),
   ])
   const rows = staff
     .map((e) => {
@@ -467,6 +477,7 @@ async function bir2316(p: ReportParams): Promise<Report> {
     .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
     .from(employees)
     .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
+    .where(eq(employees.company, p.company))
   const ytd = await yearToDate(
     joined.map(({ e }) => e.id),
     p.year,
@@ -528,13 +539,13 @@ async function bir2316(p: ReportParams): Promise<Report> {
 }
 
 /** Payslip lines of the cut-offs ending in a month (approved or released) */
-async function monthLines(month: string) {
+async function monthLines(month: string, company: Company) {
   const end = addDays(month.endsWith('-12') ? `${Number(month.slice(0, 4)) + 1}-01-01` : `${month.slice(0, 5)}${String(Number(month.slice(5)) + 1).padStart(2, '0')}-01`, -1)
   return db()
     .select({ l: payrollLines })
     .from(payrollLines)
     .innerJoin(payrollPeriods, eq(payrollPeriods.id, payrollLines.periodId))
-    .where(and(gte(payrollPeriods.endDate, `${month}-01`), lte(payrollPeriods.endDate, end), inArray(payrollPeriods.status, ['approved', 'released'])))
+    .where(and(eq(payrollPeriods.company, company), gte(payrollPeriods.endDate, `${month}-01`), lte(payrollPeriods.endDate, end), inArray(payrollPeriods.status, ['approved', 'released'])))
     .then((r) => r.map((x) => x.l))
 }
 
@@ -555,11 +566,12 @@ async function loanPaid(lines: (typeof payrollLines.$inferSelect)[], type: 'sss'
 export const sssEc = (msc: Decimal.Value) => (new Decimal(msc).lt(15000) ? '10.00' : '30.00')
 
 async function remittance(kind: 'sss' | 'philhealth' | 'pagibig', p: ReportParams): Promise<Report> {
-  const lines = await monthLines(p.month)
+  const lines = await monthLines(p.month, p.company)
   const joined = await db()
     .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
     .from(employees)
     .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
+    .where(eq(employees.company, p.company))
   const byId = new Map(joined.map((row) => [row.e.id, row]))
   const loans = kind === 'philhealth' ? new Map<string, Decimal>() : await loanPaid(lines, kind)
   const ids = [...new Set(lines.map((l) => l.employeeId))]
@@ -603,6 +615,8 @@ async function remittance(kind: 'sss' | 'philhealth' | 'pagibig', p: ReportParam
     ...(kind !== 'philhealth' ? [{ key: 'loan', label: 'Loan payments', type: 'money' as const }] : []),
   ]
   const missing = rows.filter((r) => !r.idNo).length
+  const employer = await getCompanyProfile(p.company)
+  const employerNo = employer[kind]
   return {
     key: `${kind}-remittance`,
     title: `${label} contributions${kind === 'philhealth' ? '' : ' and loans'}`,
@@ -611,6 +625,7 @@ async function remittance(kind: 'sss' | 'philhealth' | 'pagibig', p: ReportParam
     rows,
     totals: Object.fromEntries(columns.filter((c) => c.type === 'money' && c.key !== 'msc').map((c) => [c.key, sumBy(rows, c.key)])),
     notes: [
+      `Employer: ${employer.name}${employerNo ? ` · ${label} employer no. ${employerNo}` : ` — add the ${label} employer number in Settings → Company profile`}`,
       ...(missing ? [`${missing} employee(s) have no ${idLabel} on file — add it on their profile before filing.`] : []),
       kind === 'sss' ? 'EC (employer-paid): ₱10 for an MSC below ₱15,000, ₱30 from ₱15,000.' : '',
     ].filter(Boolean),
@@ -630,7 +645,14 @@ async function periodLines(p: ReportParams) {
     })
     .from(payrollLines)
     .innerJoin(payrollPeriods, eq(payrollPeriods.id, payrollLines.periodId))
-    .where(and(gte(payrollPeriods.endDate, p.from), lte(payrollPeriods.endDate, p.to), inArray(payrollPeriods.status, ['review', 'approved', 'released'])))
+    .where(
+      and(
+        eq(payrollPeriods.company, p.company),
+        gte(payrollPeriods.endDate, p.from),
+        lte(payrollPeriods.endDate, p.to),
+        inArray(payrollPeriods.status, ['review', 'approved', 'released']),
+      ),
+    )
 }
 
 const employerCost = (l: typeof payrollLines.$inferSelect) => new Decimal(l.employerSss).plus(l.employerPhilhealth).plus(l.employerPagibig)
@@ -740,11 +762,19 @@ async function overtimeCost(p: ReportParams): Promise<Report> {
     db()
       .select()
       .from(overtime)
-      .where(and(eq(overtime.status, 'approved'), gte(overtime.date, p.from), lte(overtime.date, p.to))),
+      .where(
+        and(
+          eq(overtime.status, 'approved'),
+          gte(overtime.date, p.from),
+          lte(overtime.date, p.to),
+          inArray(overtime.employeeId, db().select({ id: employees.id }).from(employees).where(eq(employees.company, p.company))),
+        ),
+      ),
     db()
       .select({ e: employees, avatarAt: employeeAvatars.updatedAt })
       .from(employees)
-      .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id)),
+      .leftJoin(employeeAvatars, eq(employeeAvatars.employeeId, employees.id))
+      .where(eq(employees.company, p.company)),
   ])
   const staffById = new Map(joined.map((row) => [row.e.id, row]))
   const byEmp = new Map<string, { pay: Decimal; holiday: Decimal; night: Decimal }>()
@@ -802,6 +832,7 @@ async function crewMovement(p: ReportParams): Promise<Report> {
     .from(crewAssignments)
     .innerJoin(employees, eq(employees.id, crewAssignments.employeeId))
     .innerJoin(vessels, eq(vessels.id, crewAssignments.vesselId))
+    .where(eq(employees.company, p.company))
   const inRange = rows
     .filter(({ a }) => a.embarkDate <= p.to && (a.disembarkDate ?? '9999-12-31') >= p.from)
     .sort((x, y) => `${x.lastName}${x.a.embarkDate}`.localeCompare(`${y.lastName}${y.a.embarkDate}`))
@@ -834,8 +865,8 @@ async function crewMovement(p: ReportParams): Promise<Report> {
   }
 }
 
-async function vesselManning(): Promise<Report> {
-  const [list, aboard] = await Promise.all([db().select().from(vessels), currentCrew()])
+async function vesselManning(p: ReportParams): Promise<Report> {
+  const [list, aboard] = await Promise.all([db().select().from(vessels).where(eq(vessels.company, p.company)), currentCrew(p.company)])
   return {
     key: 'vessel-manning',
     title: 'Vessel manning',
@@ -866,8 +897,8 @@ async function vesselManning(): Promise<Report> {
   }
 }
 
-async function licenseExpiry(): Promise<Report> {
-  const rows = await licenses(90)
+async function licenseExpiry(p: ReportParams): Promise<Report> {
+  const rows = await licenses(90, p.company)
   return {
     key: 'license-expiry',
     title: 'License expiry',
@@ -885,8 +916,8 @@ async function licenseExpiry(): Promise<Report> {
   }
 }
 
-async function cadetReport(): Promise<Report> {
-  const list = await db().select({ c: cadets, vesselName: vessels.name }).from(cadets).leftJoin(vessels, eq(vessels.id, cadets.vesselId))
+async function cadetReport(p: ReportParams): Promise<Report> {
+  const list = await db().select({ c: cadets, vesselName: vessels.name }).from(cadets).leftJoin(vessels, eq(vessels.id, cadets.vesselId)).where(eq(cadets.company, p.company))
   return {
     key: 'cadets',
     title: 'Cadetship',

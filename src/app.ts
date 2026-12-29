@@ -22,7 +22,7 @@ export function createApp() {
       origin: (origin, cb) => cb(null, !origin || config.corsOrigins.includes(origin)),
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Device-Key'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Device-Key', 'X-Company'],
       maxAge: 600,
     }),
   )

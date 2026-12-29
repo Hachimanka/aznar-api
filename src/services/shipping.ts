@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNull, ne } from 'drizzle-orm'
 import { db, type Exec } from '../db/index.js'
-import { crewAssignments, employeeRecords, employees, licenseAlerts, vessels } from '../db/schema.js'
+import { crewAssignments, employeeRecords, employees, licenseAlerts, vessels, type Company } from '../db/schema.js'
 import { addDays, manilaDate } from '../lib/dates.js'
 import { badRequest, conflict } from '../lib/http.js'
 import { notify } from './core.js'
@@ -41,7 +41,7 @@ export async function assertNoOverlap(s: Stint, q: Exec) {
 }
 
 /** Who is aboard each vessel now (open stints) */
-export async function currentCrew(q: Exec = db()) {
+export async function currentCrew(company?: Company, q: Exec = db()) {
   return q
     .select({
       a: crewAssignments,
@@ -53,7 +53,92 @@ export async function currentCrew(q: Exec = db()) {
     .from(crewAssignments)
     .innerJoin(employees, eq(employees.id, crewAssignments.employeeId))
     .innerJoin(vessels, eq(vessels.id, crewAssignments.vesselId))
-    .where(isNull(crewAssignments.disembarkDate))
+    .where(and(isNull(crewAssignments.disembarkDate), company ? eq(vessels.company, company) : undefined))
+}
+
+/**
+ * Keep Fleet & Crew (`crew_assignments`) in sync when an employee's department is set to (or moved away from)
+ * a registered vessel of their company.
+ * - New employee in a vessel department -> creates an active embarkation stint from `hireDate`.
+ * - Employee department changed to a vessel -> transfers from any open stint or embarks them today.
+ * - Employee department changed away from their current vessel -> closes that open stint as a transfer.
+ */
+export async function syncCrewForEmployeeDepartment(
+  params: {
+    employee: Pick<typeof employees.$inferSelect, 'id' | 'company' | 'department' | 'position' | 'hireDate' | 'status'>
+    previousDepartment?: string
+    isNew?: boolean
+    createdById?: string | null
+  },
+  q: Exec,
+) {
+  const { employee, previousDepartment, isNew, createdById } = params
+  if (employee.status === 'resigned') return
+  if (!isNew && previousDepartment === employee.department) return
+
+  const [[targetVessel], existing] = await Promise.all([
+    q
+      .select()
+      .from(vessels)
+      .where(and(eq(vessels.company, employee.company), eq(vessels.name, employee.department))),
+    q.select().from(crewAssignments).where(eq(crewAssignments.employeeId, employee.id)),
+  ])
+
+  const active = existing.find((s) => !s.disembarkDate)
+  const today = manilaDate()
+
+  if (targetVessel) {
+    if (active?.vesselId === targetVessel.id) return
+    const embarkDate = isNew
+      ? employee.hireDate
+      : active
+        ? today < active.embarkDate
+          ? active.embarkDate
+          : today
+        : today < employee.hireDate
+          ? employee.hireDate
+          : today
+
+    if (active) {
+      await q
+        .update(crewAssignments)
+        .set({ disembarkDate: embarkDate, disembarkReason: 'transfer' })
+        .where(eq(crewAssignments.id, active.id))
+    }
+
+    const others = existing.filter((s) => s.id !== active?.id)
+    const candidate = { embarkDate, disembarkDate: null }
+    if (!others.some((o) => overlaps(o, candidate))) {
+      await q.insert(crewAssignments).values({
+        employeeId: employee.id,
+        vesselId: targetVessel.id,
+        rank: employee.position,
+        embarkDate,
+        embarkPort: targetVessel.homePort || '',
+        disembarkDate: null,
+        disembarkReason: null,
+        remarks: isNew ? 'Assigned on hire' : active ? 'Transferred via employee profile' : 'Assigned via employee profile',
+        createdById: createdById ?? null,
+      })
+    }
+    return
+  }
+
+  // Moved from a vessel department to an office / shore department: disembark their matching active stint
+  if (active && previousDepartment) {
+    const [activeVessel] = await q.select({ name: vessels.name }).from(vessels).where(eq(vessels.id, active.vesselId))
+    if (activeVessel?.name === previousDepartment) {
+      const disembarkDate = today < active.embarkDate ? active.embarkDate : today
+      await q
+        .update(crewAssignments)
+        .set({
+          disembarkDate,
+          disembarkReason: 'transfer',
+          remarks: active.remarks || `Reassigned to ${employee.department}`,
+        })
+        .where(eq(crewAssignments.id, active.id))
+    }
+  }
 }
 
 /* ------------------------------ License expiry ------------------------------ */
@@ -72,13 +157,13 @@ export type LicenseRow = {
 }
 
 /** Certifications / licenses with an expiry date. `withinDays` keeps the expired and those expiring within that many days. */
-export async function licenses(withinDays: number | null, q: Exec = db()) {
+export async function licenses(withinDays: number | null, company?: Company, q: Exec = db()) {
   const today = manilaDate()
   const rows = await q
     .select({ r: employeeRecords, firstName: employees.firstName, lastName: employees.lastName, department: employees.department, status: employees.status })
     .from(employeeRecords)
     .innerJoin(employees, eq(employees.id, employeeRecords.employeeId))
-    .where(and(eq(employeeRecords.kind, 'certification'), ne(employees.status, 'resigned')))
+    .where(and(eq(employeeRecords.kind, 'certification'), ne(employees.status, 'resigned'), company ? eq(employees.company, company) : undefined))
   const out: LicenseRow[] = []
   for (const { r, firstName, lastName, department } of rows) {
     const expiry = typeof r.data.expiryDate === 'string' ? r.data.expiryDate : ''
@@ -108,7 +193,7 @@ export const ALERT_THRESHOLDS = [60, 30, 0] as const
  * threshold is sent once per expiry date. Run daily by the Vercel cron, and whenever HR opens the license dashboard.
  */
 export async function runLicenseAlerts(q: Exec = db()) {
-  const list = await licenses(60, q)
+  const list = await licenses(60, undefined, q)
   if (!list.length) return { sent: 0 }
   const sentBefore = await q
     .select()

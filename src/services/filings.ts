@@ -67,12 +67,22 @@ export function parseFiling(kind: FilingKind, data: unknown) {
   return { data: v, startDate, endDate }
 }
 
-/** Refuse dates inside a payroll that's under review, approved or released. */
-export async function assertDatesOpen(startDate: string, endDate: string, tx: Tx) {
+/** The employee's company: its payroll periods are the ones their dates fall in. */
+const companyOfEmployee = (employeeId: string, tx: Tx) => tx.select({ company: employees.company }).from(employees).where(eq(employees.id, employeeId))
+
+/** Refuse dates inside the employee's company payroll that's under review, approved or released. */
+export async function assertDatesOpen(employeeId: string, startDate: string, endDate: string, tx: Tx) {
   const locked = await tx
     .select({ label: payrollPeriods.label, status: payrollPeriods.status })
     .from(payrollPeriods)
-    .where(and(lte(payrollPeriods.startDate, endDate), gte(payrollPeriods.endDate, startDate), inArray(payrollPeriods.status, ['review', 'approved', 'released'])))
+    .where(
+      and(
+        inArray(payrollPeriods.company, companyOfEmployee(employeeId, tx)),
+        lte(payrollPeriods.startDate, endDate),
+        gte(payrollPeriods.endDate, startDate),
+        inArray(payrollPeriods.status, ['review', 'approved', 'released']),
+      ),
+    )
   if (locked.length) throw conflict(`The ${locked[0].label} payroll is already ${locked[0].status} — filings for those dates are closed`)
 }
 
@@ -82,12 +92,12 @@ export async function assertEmployed(employeeId: string, startDate: string, tx: 
   if (e && startDate < e.hireDate) throw badRequest('That date is before the employee was hired')
 }
 
-/** Send every computed cut-off covering these dates back to draft (throws if one is locked). */
-async function reopenRange(startDate: string, endDate: string, tx: Tx) {
+/** Send every computed cut-off of the employee's company covering these dates back to draft (throws if one is locked). */
+async function reopenRange(employeeId: string, startDate: string, endDate: string, tx: Tx) {
   const periods = await tx
     .select({ id: payrollPeriods.id })
     .from(payrollPeriods)
-    .where(and(lte(payrollPeriods.startDate, endDate), gte(payrollPeriods.endDate, startDate)))
+    .where(and(inArray(payrollPeriods.company, companyOfEmployee(employeeId, tx)), lte(payrollPeriods.startDate, endDate), gte(payrollPeriods.endDate, startDate)))
   for (const p of periods) await reopenForAttendance(p.id, tx)
 }
 
@@ -120,7 +130,7 @@ export async function applyFiling(r: Request, actor: { name: string }, tx: Tx, o
       const date = d.date as string
       const p = punchInstants(date, d as unknown as Punches)
       if (!p.ok) throw badRequest(p.error)
-      await reopenRange(date, date, tx)
+      await reopenRange(r.employeeId, date, date, tx)
       const [before] = await tx
         .select()
         .from(attendance)
@@ -135,7 +145,7 @@ export async function applyFiling(r: Request, actor: { name: string }, tx: Tx, o
     case 'undertime':
       return { summary: `excused undertime on ${d.date as string} (left ${d.timeOut as string})`, note: 'Your undertime was approved as excused. Undertime hours are unpaid.' }
     case 'official_business': {
-      await reopenRange(r.startDate!, r.endDate!, tx)
+      await reopenRange(r.employeeId, r.startDate!, r.endDate!, tx)
       const range = r.startDate === r.endDate ? r.startDate : `${r.startDate} to ${r.endDate}`
       return { summary: `official business ${range} · ${d.location as string}`, note: `Your official business on ${range} counts as time worked.` }
     }
@@ -144,7 +154,7 @@ export async function applyFiling(r: Request, actor: { name: string }, tx: Tx, o
       const hours = overtimeInput?.hours ?? (d.hours as number | undefined)
       if (!date || !hours) throw badRequest('Enter the overtime date, hours and type to approve it')
       if (date > manilaDate()) throw badRequest('Overtime can’t be approved for a future date')
-      await reopenRange(date, date, tx)
+      await reopenRange(r.employeeId, date, date, tx)
       const kind = overtimeInput?.kind ?? (await overtimeKindFor(r.employeeId, date, tx))
       const [created] = await tx
         .insert(overtime)

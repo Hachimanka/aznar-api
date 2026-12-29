@@ -153,6 +153,7 @@ export function apayEmployee(e: Employee) {
   return {
     id: e.id,
     employeeNo: e.employeeNo,
+    company: e.company,
     firstName: e.firstName,
     lastName: e.lastName,
     fullName: fullName(e),
@@ -288,6 +289,8 @@ export const apayAnnouncement = (a: Row<typeof schema.announcements>, commentCou
   commentCount,
   status: a.status,
   audience: a.audience,
+  /** null = posted to every company */
+  company: a.company ?? null,
 })
 
 export const apayAudit = (a: Row<typeof schema.auditLog>) => ({

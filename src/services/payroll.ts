@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNotNull, lte, ne } from 'drizzle-orm'
 import { Decimal } from 'decimal.js'
 import { db, type Exec, type Tx } from '../db/index.js'
-import { adjustments, employees, finalPays, payEntries, payrollLines, payrollPeriods, type LineItem, type periodStatus } from '../db/schema.js'
+import { adjustments, employees, finalPays, payEntries, payrollLines, payrollPeriods, type Company, type LineItem, type periodStatus } from '../db/schema.js'
 import { BENEFITS_EXEMPT_CAP, VL_CONVERSION_EXEMPT_DAYS, computeCutoff, dailyRate, splitExempt, sum, thirteenthMonth, type CutoffInput } from '../lib/payroll.js'
 import { yearToDate, type YearToDate } from './yearToDate.js'
 import { getPayrollSettings } from './core.js'
@@ -14,13 +14,13 @@ import { notify } from './core.js'
 
 export type PeriodStatus = (typeof periodStatus)[number]
 
-/** Make sure the cut-off containing today exists, so there's always an open period to process. */
-export async function ensureCurrentPeriod(today = manilaDate(), q: Exec = db()) {
+/** Make sure the company's cut-off containing today exists, so there's always an open period to process. */
+export async function ensureCurrentPeriod(company: Company, today = manilaDate(), q: Exec = db()) {
   const { start, end } = cutoffFor(today)
   await q
     .insert(payrollPeriods)
-    .values({ startDate: start, endDate: end, label: periodLabel(start, end), payDate: end })
-    .onConflictDoNothing({ target: payrollPeriods.endDate })
+    .values({ company, startDate: start, endDate: end, label: periodLabel(start, end), payDate: end })
+    .onConflictDoNothing({ target: [payrollPeriods.company, payrollPeriods.endDate] })
 }
 
 async function lockPeriod(q: Exec, periodId: string) {
@@ -41,13 +41,13 @@ export async function computePeriod(periodId: string, actor: { userId?: string }
     await q
       .select()
       .from(employees)
-      .where(and(ne(employees.status, 'resigned'), lte(employees.hireDate, period.endDate)))
+      .where(and(eq(employees.company, period.company), ne(employees.status, 'resigned'), lte(employees.hireDate, period.endDate)))
   ).filter((e) => !separated.has(e.id))
   const ids = staff.map((e) => e.id)
   const settings = await getPayrollSettings(q)
   const year = period.endDate.slice(0, 4)
-  // The 13th month is paid once, in the December 16–31 cut-off
-  const thirteenthHere = settings.thirteenthMonthAuto !== false && period.endDate.endsWith('-12-31')
+  // The 13th month is paid once, in the final December cut-off (Dec 11–25; also supports legacy Dec 16–31)
+  const thirteenthHere = settings.thirteenthMonthAuto !== false && (period.endDate.endsWith('-12-25') || period.endDate.endsWith('-12-31'))
   const [ytd, entries] = await Promise.all([
     yearToDate(ids, year, { excludePeriodId: period.id }, q),
     ids.length ? q.select().from(payEntries).where(eq(payEntries.periodId, period.id)) : Promise.resolve([]),
@@ -164,7 +164,7 @@ type PayEntry = typeof payEntries.$inferSelect
 
 /**
  * One-time earnings for one employee's cut-off, with the tax-exempt part of each:
- * - 13th month (auto in the Dec 16–31 cut-off): basic earned this year ÷ 12, less any already paid
+ * - 13th month (auto in the Dec 11–25 cut-off): basic earned this year ÷ 12, less any already paid
  * - 13th month + bonuses are exempt up to ₱90,000 a year; the rest is taxable
  * - VL conversion: days × daily rate; up to 10 days a year are de minimis
  * - other taxable / non-taxable earnings as entered; deductions go with the other post-tax deductions
@@ -237,17 +237,30 @@ export async function reopenForAttendance(periodId: string, tx: Tx) {
 }
 
 const transitions: Partial<Record<PeriodStatus, PeriodStatus[]>> = {
-  computed: ['review'],
+  computed: ['draft', 'review'],
   review: ['computed', 'approved'],
   approved: ['released'],
 }
 
-/** Move a period through review → approval → release, enforcing permissions (HR runs every step). Run inside a transaction. */
+/** Move a period through draft ← computed → review → approval → release, enforcing permissions (HR runs every step). Run inside a transaction. */
 export async function transitionPeriod(periodId: string, to: PeriodStatus, actor: { userId: string; name: string; role: Role }, tx: Tx) {
   const period = await lockPeriod(tx, periodId)
   if (!transitions[period.status]?.includes(to)) throw conflict(`Cannot move payroll from ${period.status} to ${to}`)
 
   const patch: Partial<typeof payrollPeriods.$inferInsert> = { status: to }
+  if (to === 'draft') {
+    if (!can(actor.role, 'payroll.process')) throw forbidden()
+    await tx.delete(payrollLines).where(eq(payrollLines.periodId, period.id))
+    Object.assign(patch, {
+      headcount: 0,
+      gross: '0',
+      deductions: '0',
+      net: '0',
+      employerContributions: '0',
+      computedAt: null,
+      computedById: null,
+    })
+  }
   if (to === 'review' && !can(actor.role, 'payroll.process')) throw forbidden()
   if (to === 'computed' && !can(actor.role, 'payroll.process') && !can(actor.role, 'payroll.approve')) throw forbidden()
   if (to === 'approved') {

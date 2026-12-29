@@ -22,7 +22,7 @@ import {
 import { HttpError, badRequest, conflict, forbidden, handler, isoDay, notFound, parse, uuid } from '../lib/http.js'
 import { eachDay, lastDayOfMonth, manilaDate } from '../lib/dates.js'
 import { auth, employeeIdOf, requireAuth, signToken } from '../middleware/auth.js'
-import { employeeDays } from '../services/attendance.js'
+import { employeeDays, employeeMonthlyAttendance } from '../services/attendance.js'
 import { employeeShifts, isWorkday } from '../services/schedule.js'
 import { assertDatesOpen, assertEmployed, isFilingKind, parseFiling, structuredKinds } from '../services/filings.js'
 import { loansOf } from '../services/loans.js'
@@ -357,6 +357,18 @@ azoneRouter.get(
   }),
 )
 
+/** Full 1-month attendance calendar & DTR breakdown for the signed-in employee (never includes salary). */
+azoneRouter.get(
+  '/attendance/calendar',
+  handler(async (req) => {
+    const { month } = parse(z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional() }), req.query)
+    const targetMonth = month ?? manilaDate().slice(0, 7)
+    const data = await employeeMonthlyAttendance(employeeIdOf(req), targetMonth, { includeSalary: false })
+    if (!data) throw notFound('Employee')
+    return data
+  }),
+)
+
 azoneRouter.get(
   '/attendance/summary',
   handler(async (req) => {
@@ -486,7 +498,7 @@ azoneRouter.post(
     const r = await db().transaction(async (tx) => {
       if (filing) {
         await assertEmployed(employeeId, filing.startDate, tx)
-        await assertDatesOpen(filing.startDate, filing.endDate, tx)
+        await assertDatesOpen(employeeId, filing.startDate, filing.endDate, tx)
       }
       const [created] = await tx
         .insert(employeeRequests)
@@ -520,6 +532,8 @@ async function visibleTo(employeeId: string) {
   const today = manilaDate()
   return and(
     eq(announcements.status, 'published'),
+    // Their own company's announcements and the ones posted to every company
+    or(isNull(announcements.company), eq(announcements.company, e.company)),
     or(eq(announcements.audience, 'all'), eq(announcements.audience, e.department)),
     or(isNull(announcements.displayUntil), gte(announcements.displayUntil, today)),
   )

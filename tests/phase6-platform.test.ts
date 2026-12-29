@@ -62,13 +62,22 @@ describe('access rights (#85)', () => {
 
     expect((await login('fiona@aznar.com')).status).toBe(403)
 
-    const grant = await as(hr, 'put', '/apay/access/roles', { payroll_admin: [], finance: ['reports.view'], management: [] })
+    // A module permission alone isn't enough: the role also needs a company to open
+    expect((await as(hr, 'put', '/apay/access/roles', { payroll_admin: [], finance: ['reports.view'], management: [] })).status).toBe(200)
+    expect((await login('fiona@aznar.com')).status).toBe(403)
+
+    const grant = await as(hr, 'put', '/apay/access/roles', { payroll_admin: [], finance: ['reports.view', 'company.asc'], management: [] })
     expect(grant.status).toBe(200)
     const ok = await login('fiona@aznar.com')
     expect(ok.status).toBe(200)
-    expect(ok.body.user.permissions).toEqual(['reports.view'])
+    expect(ok.body.user.permissions).toEqual(['reports.view', 'company.asc'])
     const fin = ok.body.token
-    expect((await as(fin, 'get', '/apay/me')).body.permissions).toEqual(['reports.view'])
+    const me = (await as(fin, 'get', '/apay/me')).body
+    expect(me.permissions).toEqual(['reports.view', 'company.asc'])
+    expect(me.companies).toEqual(['ASC'])
+    expect((await as(fin, 'get', '/apay/companies')).body.map((c: { code: string }) => c.code)).toEqual(['ASC'])
+    // Only the granted company opens
+    expect((await as(fin, 'get', '/apay/periods').set('X-Company', 'EBASCO')).status).toBe(403)
     // Can read, can't write or open settings
     expect((await as(fin, 'get', '/apay/periods')).status).toBe(200)
     expect((await as(fin, 'post', '/apay/applicants', { firstName: 'A', lastName: 'B', position: 'Deckhand' })).status).toBe(403)

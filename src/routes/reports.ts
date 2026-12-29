@@ -4,6 +4,7 @@ import { handler, isoDay, notFound, parse } from '../lib/http.js'
 import { addDays, manilaDate } from '../lib/dates.js'
 import { requirePermission } from '../middleware/auth.js'
 import { reportCatalog, type ReportKey } from '../services/reports.js'
+import { companyOf } from '../lib/company.js'
 
 /** Phase 4 reports. Mounted under /apay; everything needs the reports.view permission. */
 export const reportsRouter = Router()
@@ -37,6 +38,6 @@ reportsRouter.get(
       }),
       req.query,
     )
-    return entry.run(p)
+    return entry.run({ ...p, company: companyOf(req) })
   }),
 )

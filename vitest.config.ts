@@ -6,5 +6,6 @@ export default defineConfig({
     hookTimeout: 180_000,
     testTimeout: 30_000,
     fileParallelism: false,
+    setupFiles: ['./tests/setup.ts'],
   },
 })

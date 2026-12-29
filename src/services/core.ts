@@ -2,6 +2,7 @@ import type { Request } from 'express'
 import { eq } from 'drizzle-orm'
 import { db, type Exec } from '../db/index.js'
 import { auditLog, employeeAvatars, notifications, settings } from '../db/schema.js'
+import { companyNames, type Company } from '../lib/company.js'
 
 /* --------------------------------- Settings --------------------------------- */
 
@@ -9,14 +10,14 @@ export type PayrollSettings = {
   companyName: string
   payFrequency: 'semi-monthly'
   firstCutoff: { start: number; end: number; payDay: number }
-  secondCutoff: { start: number; end: number; payDay: string }
+  secondCutoff: { start: number; end: number; payDay: number | string }
   graceMinutes: number
   roundLateTo: number
   requireTwoStepApproval: boolean
   autoPublishToAzone: boolean
   /** Email each employee a link to their payslip when a payroll is released */
   emailPayslips: boolean
-  /** Add the 13th month to the December 16–31 payroll automatically */
+  /** Add the 13th month to the December 11–25 payroll automatically */
   thirteenthMonthAuto: boolean
   /** Shift start, minutes after midnight (8:00 AM) */
   shiftStartMinutes: number
@@ -36,8 +37,8 @@ export type CompanyInfo = {
 export const defaultPayrollSettings: PayrollSettings = {
   companyName: 'Aznar',
   payFrequency: 'semi-monthly',
-  firstCutoff: { start: 1, end: 15, payDay: 15 },
-  secondCutoff: { start: 16, end: 31, payDay: 'last' },
+  firstCutoff: { start: 26, end: 10, payDay: 10 },
+  secondCutoff: { start: 11, end: 25, payDay: 25 },
   graceMinutes: 5,
   roundLateTo: 1,
   requireTwoStepApproval: true,
@@ -57,6 +58,37 @@ export const getPayrollSettings = (q?: Exec) => getSetting<PayrollSettings>('pay
 /** The holiday calendar now lives in its own table (services/schedule.ts); re-exported for existing callers. */
 export { getHolidays } from './schedule.js'
 
+/** One company's letterhead and employer registration numbers (settings key `company:<code>`). */
+export type CompanyProfile = {
+  code: Company
+  name: string
+  address: string
+  contact: string
+  tin: string
+  sss: string
+  philhealth: string
+  pagibig: string
+}
+
+const defaultAddress = '2nd Floor Manoling 2 Bldg., V. Gullas St., Brgy. San Roque, Cebu City 6000'
+const defaultContact = 'Tel No. (032) 234-4624-27 · Telefax 233-2027'
+
+export async function getCompanyProfile(company: Company, q: Exec = db()): Promise<CompanyProfile> {
+  const [row] = await q.select().from(settings).where(eq(settings.key, `company:${company}`))
+  const saved = (row?.value ?? {}) as Partial<CompanyProfile>
+  return {
+    name: companyNames[company],
+    address: defaultAddress,
+    contact: defaultContact,
+    tin: '',
+    sss: '',
+    philhealth: '',
+    pagibig: '',
+    ...saved,
+    code: company,
+  }
+}
+
 export async function saveSetting(key: string, value: unknown) {
   await db().insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } })
 }
@@ -64,7 +96,7 @@ export async function saveSetting(key: string, value: unknown) {
 /* ---------------------------------- Audit ---------------------------------- */
 
 export async function audit(req: Request, action: string, target: string, q: Exec = db()) {
-  await q.insert(auditLog).values({ actor: req.auth?.name ?? 'System', actorId: req.auth?.userId, action, target })
+  await q.insert(auditLog).values({ actor: req.auth?.name ?? 'System', actorId: req.auth?.userId, action, target, company: req.company ?? null })
 }
 
 /* ------------------------------ Notifications ------------------------------ */

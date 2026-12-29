@@ -269,14 +269,14 @@ export async function ingestPunches(deviceId: string, punches: DevicePunch[]) {
   const errors: string[] = []
   const nos = [...new Set(punches.map((p) => p.employeeNo))]
   const staff = await db()
-    .select({ id: employees.id, employeeNo: employees.employeeNo, status: employees.status, hireDate: employees.hireDate })
+    .select({ id: employees.id, employeeNo: employees.employeeNo, status: employees.status, hireDate: employees.hireDate, company: employees.company })
     .from(employees)
     .where(inArray(employees.employeeNo, nos))
   const byNo = new Map(staff.map((e) => [e.employeeNo, e]))
   const shifts = await employeeShifts(staff.map((e) => e.id))
   const now = Date.now()
 
-  const groups = new Map<string, { employeeId: string; date: string; punches: { at: Date; kind?: Kind }[] }>()
+  const groups = new Map<string, { employeeId: string; company: string; date: string; punches: { at: Date; kind?: Kind }[] }>()
   let skipped = 0
   for (const p of punches) {
     const e = byNo.get(p.employeeNo)
@@ -296,7 +296,7 @@ export async function ingestPunches(deviceId: string, punches: DevicePunch[]) {
       continue
     }
     const key = `${e.id}|${date}`
-    if (!groups.has(key)) groups.set(key, { employeeId: e.id, date, punches: [] })
+    if (!groups.has(key)) groups.set(key, { employeeId: e.id, company: e.company, date, punches: [] })
     groups.get(key)!.punches.push({ at: p.at, kind: p.kind })
   }
 
@@ -308,15 +308,18 @@ export async function ingestPunches(deviceId: string, punches: DevicePunch[]) {
         .select()
         .from(payrollPeriods)
         .where(and(lte(payrollPeriods.startDate, dates[dates.length - 1]), gte(payrollPeriods.endDate, dates[0])))
+      // Each company has its own cut-offs: only the companies of the punching employees are touched
+      const companiesHere = new Set([...groups.values()].map((g) => g.company))
       const lockedDates = new Set<string>()
       for (const p of periods) {
-        const inside = dates.filter((d) => p.startDate <= d && d <= p.endDate)
+        if (!companiesHere.has(p.company)) continue
+        const inside = dates.filter((d) => p.startDate <= d && d <= p.endDate && [...groups.values()].some((g) => g.company === p.company && g.date === d))
         if (!inside.length) continue
         if (p.status === 'draft' || p.status === 'computed') await reopenForAttendance(p.id, tx)
-        else inside.forEach((d) => lockedDates.add(d))
+        else inside.forEach((d) => lockedDates.add(`${p.company}|${d}`))
       }
       for (const g of groups.values()) {
-        if (lockedDates.has(g.date)) {
+        if (lockedDates.has(`${g.company}|${g.date}`)) {
           errors.push(`${g.date}: that payroll is already locked — ask HR to correct it`)
           skipped += g.punches.length
           continue

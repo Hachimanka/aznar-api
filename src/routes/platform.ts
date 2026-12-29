@@ -6,9 +6,11 @@ import { db, type Tx } from '../db/index.js'
 import { applicantStages, applicants, biometricDevices, employees, preEmploymentDocs, settings, users, type ApplicantStage } from '../db/schema.js'
 import { badRequest, conflict, forbidden, handler, isoDay, notFound, parse, pesoString, uuid } from '../lib/http.js'
 import { manilaDate } from '../lib/dates.js'
-import { allPermissions, permissionsOf, roleLabels, roleMatrix, staffRoles, type Permission, type StaffRole } from '../lib/permissions.js'
+import { getAllPermissions, getPermissionLabels, isValidPermission, permissionsOf, roleLabels, roleMatrix, staffRoles, type Permission, type StaffRole } from '../lib/permissions.js'
 import { auth, requirePermission } from '../middleware/auth.js'
 import { audit } from '../services/core.js'
+import { companiesOf, companyOf, type Company } from '../lib/company.js'
+import { addCompany, companyThemes, getCompanies, loadCompanies, updateCompany, type CompanyConfig } from '../services/companies.js'
 import { saveRoleMatrix } from '../services/roles.js'
 import {
   anonymizeEmployee,
@@ -37,7 +39,90 @@ const otherRoles = staffRoles.filter((r): r is Exclude<StaffRole, 'hr'> => r !==
 /** What the signed-in account may do now (the APAY menu refreshes from this) */
 platformRouter.get(
   '/me',
-  handler(async (req) => ({ role: auth(req).role, permissions: permissionsOf(auth(req).role) })),
+  handler(async (req) => ({ role: auth(req).role, permissions: permissionsOf(auth(req).role), companies: companiesOf(auth(req).role) })),
+)
+
+async function withHeadcounts(list: CompanyConfig[]) {
+  const codes = list.map((c) => c.code)
+  const counts = codes.length
+    ? await db()
+        .select({ company: employees.company, n: sql<number>`count(*)::int` })
+        .from(employees)
+        .where(and(inArray(employees.company, codes), ne(employees.status, 'resigned')))
+        .groupBy(employees.company)
+    : []
+  return list.map((c) => ({ ...c, employees: counts.find((x) => x.company === c.code)?.n ?? 0 }))
+}
+
+/** The active companies this account may open, with their headcount — the company picker after sign-in */
+platformRouter.get(
+  '/companies',
+  handler(async (req) => {
+    await loadCompanies()
+    const allowed = new Set(companiesOf(auth(req).role))
+    return withHeadcounts(getCompanies().filter((c) => c.active && allowed.has(c.code)))
+  }),
+)
+
+/** All configured companies (including archived), for Settings → Companies management */
+platformRouter.get(
+  '/companies/all',
+  requirePermission('settings.manage'),
+  handler(async () => {
+    const list = await loadCompanies(db(), true)
+    return withHeadcounts(list)
+  }),
+)
+
+const createCompanySchema = z.object({
+  code: z
+    .string()
+    .trim()
+    .transform((v) => v.toUpperCase())
+    .refine((v) => /^[A-Z0-9][A-Z0-9_-]{1,15}$/.test(v), 'Code must be 2–16 letters, numbers, dashes or underscores'),
+  name: z.string().trim().min(2, 'Enter the registered company name').max(120),
+  short: z.string().trim().min(2).max(40).optional(),
+  theme: z.enum(companyThemes).optional(),
+})
+
+/** HR adds a new company dynamically; it appears immediately in the picker, switcher, transfers and access rights. */
+platformRouter.post(
+  '/companies',
+  hrOnly,
+  handler(async (req, res) => {
+    const input = parse(createCompanySchema, req.body)
+    const created = await addCompany(input)
+    await audit(req, 'Added company', `${created.code} · ${created.name}`)
+    res.status(201)
+    return { ...created, employees: 0 }
+  }),
+)
+
+const updateCompanySchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  short: z.string().trim().min(2).max(40).optional(),
+  theme: z.enum(companyThemes).optional(),
+  active: z.boolean().optional(),
+})
+
+platformRouter.put(
+  '/companies/:code',
+  hrOnly,
+  handler(async (req) => {
+    const code = String(req.params.code).trim().toUpperCase()
+    const input = parse(updateCompanySchema, req.body)
+    if (input.active === false) {
+      const [{ n }] = await db()
+        .select({ n: sql<number>`count(*)::int` })
+        .from(employees)
+        .where(and(eq(employees.company, code), ne(employees.status, 'resigned')))
+      if (n > 0) throw conflict(`Transfer or separate the ${n} active employee${n === 1 ? '' : 's'} in ${code} before archiving it`)
+    }
+    const updated = await updateCompany(code, input)
+    await audit(req, input.active === false ? 'Archived company' : 'Updated company', `${updated.code} · ${updated.name}`)
+    const [withCount] = await withHeadcounts([updated])
+    return withCount
+  }),
 )
 
 const staffAccount = (u: typeof users.$inferSelect) => ({
@@ -55,22 +140,32 @@ platformRouter.get(
   '/access',
   requirePermission('settings.manage'),
   handler(async () => {
+    await loadCompanies()
     const accounts = await db()
       .select()
       .from(users)
       .where(inArray(users.role, staffRoles))
       .orderBy(asc(users.role), asc(users.name))
-    return { permissions: allPermissions, roles: roleLabels, matrix: roleMatrix(), accounts: accounts.map(staffAccount) }
+    return {
+      permissions: getAllPermissions(),
+      permissionLabels: getPermissionLabels(),
+      roles: roleLabels,
+      matrix: roleMatrix(),
+      accounts: accounts.map(staffAccount),
+    }
   }),
 )
 
-const permissionList = z.array(z.enum(allPermissions as [Permission, ...Permission[]])).max(allPermissions.length)
+const dynamicPermissionList = z
+  .array(z.string().refine((p) => isValidPermission(p), 'Unknown permission'))
+  .max(100)
 platformRouter.put(
   '/access/roles',
   hrOnly,
   handler(async (req) => {
-    const input = parse(z.object({ payroll_admin: permissionList, finance: permissionList, management: permissionList }), req.body)
-    const m = Object.fromEntries(otherRoles.map((r) => [r, [...new Set(input[r])]])) as typeof input
+    await loadCompanies()
+    const input = parse(z.object({ payroll_admin: dynamicPermissionList, finance: dynamicPermissionList, management: dynamicPermissionList }), req.body)
+    const m = Object.fromEntries(otherRoles.map((r) => [r, [...new Set(input[r])]])) as Record<Exclude<StaffRole, 'hr'>, Permission[]>
     const saved = await saveRoleMatrix(m)
     await audit(req, 'Changed access rights', otherRoles.map((r) => `${roleLabels[r]}: ${m[r].length || 'none'}`).join(' · '))
     return { matrix: saved }
@@ -153,7 +248,7 @@ platformRouter.put(
 platformRouter.get(
   '/privacy',
   requirePermission('settings.manage'),
-  handler(async () => {
+  handler(async (req) => {
     const settings = await getPrivacy()
     const [counts] = await db()
       .select({
@@ -162,7 +257,7 @@ platformRouter.get(
         older: sql<number>`count(*) filter (where ${employees.privacyConsentAt} is not null and ${employees.privacyConsentVersion} <> ${settings.noticeVersion})::int`,
       })
       .from(employees)
-      .where(ne(employees.status, 'resigned'))
+      .where(and(ne(employees.status, 'resigned'), eq(employees.company, companyOf(req))))
     return { settings, consent: counts, dueForErasure: await dueForErasure() }
   }),
 )
@@ -430,7 +525,7 @@ platformRouter.get(
     const rows = await db()
       .select()
       .from(applicants)
-      .where(employeeId ? eq(applicants.employeeId, employeeId) : undefined)
+      .where(and(eq(applicants.company, companyOf(req)), employeeId ? eq(applicants.employeeId, employeeId) : undefined))
       .orderBy(desc(applicants.appliedDate), asc(applicants.lastName))
     return rows.map(apayApplicant)
   }),
@@ -451,7 +546,7 @@ platformRouter.post(
     const appliedDate = input.appliedDate ?? manilaDate()
     const [a] = await db()
       .insert(applicants)
-      .values({ ...applicantValues(input), appliedDate, stageHistory: [{ stage: 'applied', date: appliedDate, note: input.source ? `Source: ${input.source}` : '', by: auth(req).name }] })
+      .values({ ...applicantValues(input), company: companyOf(req), appliedDate, stageHistory: [{ stage: 'applied', date: appliedDate, note: input.source ? `Source: ${input.source}` : '', by: auth(req).name }] })
       .returning()
     await audit(req, 'Added applicant', `${a.firstName} ${a.lastName} · ${a.position}`)
     res.status(201)
@@ -512,8 +607,12 @@ platformRouter.delete(
 )
 
 /** Used by POST /apay/employees when HR hires an applicant: links the new 201 file and closes the application. */
-export async function markApplicantHired(applicantId: string, employeeId: string, by: string, tx: Tx) {
-  const [cur] = await tx.select().from(applicants).where(eq(applicants.id, applicantId)).for('update')
+export async function markApplicantHired(applicantId: string, employeeId: string, by: string, tx: Tx, company: Company) {
+  const [cur] = await tx
+    .select()
+    .from(applicants)
+    .where(and(eq(applicants.id, applicantId), eq(applicants.company, company)))
+    .for('update')
   if (!cur) throw notFound('Applicant')
   if (cur.employeeId || cur.stage === 'hired') throw conflict('This applicant was already hired')
   if (cur.stage === 'rejected' || cur.stage === 'withdrawn') throw conflict(`This applicant is ${cur.stage}`)

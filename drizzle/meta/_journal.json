@@ -120,6 +120,20 @@
       "when": 1797564855364,
       "tag": "0016_crew_rotations",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1797781244574,
+      "tag": "0017_trainees",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1798001173189,
+      "tag": "0018_companies",
+      "breakpoints": true
     }
   ]
 }

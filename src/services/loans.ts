@@ -1,7 +1,7 @@
 import { Decimal } from 'decimal.js'
 import { and, asc, desc, eq, inArray, or, isNotNull } from 'drizzle-orm'
 import { db, type Exec } from '../db/index.js'
-import { adjustments, payrollLines, payrollPeriods } from '../db/schema.js'
+import { adjustments, employees, payrollLines, payrollPeriods, type Company } from '../db/schema.js'
 import { money } from '../lib/money.js'
 
 /**
@@ -22,7 +22,7 @@ type Adjustment = typeof adjustments.$inferSelect
 const isLoan = (a: Adjustment) => a.kind === 'deduction' && (a.category === 'loan' || a.balance != null)
 
 /** Loans of the given employees (all employees when omitted), with their payments, newest loan first. */
-export async function loanLedger(employeeIds?: string[], q: Exec = db()) {
+export async function loanLedger(employeeIds?: string[], company?: Company, q: Exec = db()) {
   if (employeeIds && !employeeIds.length) return []
   const list = (
     await q
@@ -33,6 +33,7 @@ export async function loanLedger(employeeIds?: string[], q: Exec = db()) {
           eq(adjustments.kind, 'deduction'),
           or(eq(adjustments.category, 'loan'), isNotNull(adjustments.balance)),
           employeeIds ? inArray(adjustments.employeeId, employeeIds) : undefined,
+          company ? inArray(adjustments.employeeId, q.select({ id: employees.id }).from(employees).where(eq(employees.company, company))) : undefined,
         ),
       )
       .orderBy(desc(adjustments.createdAt))
@@ -87,4 +88,4 @@ export async function loanLedger(employeeIds?: string[], q: Exec = db()) {
 export type LoanView = Awaited<ReturnType<typeof loanLedger>>[number]
 
 /** One employee's loans (AZONE read-only view). */
-export const loansOf = (employeeId: string, q?: Exec) => loanLedger([employeeId], q)
+export const loansOf = (employeeId: string, q?: Exec) => loanLedger([employeeId], undefined, q)

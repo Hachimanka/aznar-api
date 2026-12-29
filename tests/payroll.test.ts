@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { addDays, cutoffFor, periodLabel } from '../src/lib/dates.js'
 import {
   computeCutoff,
   dailyRate,
@@ -92,5 +93,29 @@ describe('computeCutoff', () => {
   it('keeps net = gross - deductions to the centavo', () => {
     const r = computeCutoff({ ...base, otherDeductions: [{ label: 'SSS Loan', amount: '1250.50' }] })
     expect(sum([r.netPay, r.totalDeductions])).toBe(r.grossPay)
+  })
+})
+
+describe('cutoffFor and periodLabel (26–10 and 11–25)', () => {
+  it('assigns every calendar day continuously to 26–10 or 11–25 including month and year rollovers', () => {
+    expect(cutoffFor('2026-12-10')).toEqual({ start: '2026-11-26', end: '2026-12-10' })
+    expect(cutoffFor('2026-12-11')).toEqual({ start: '2026-12-11', end: '2026-12-25' })
+    expect(cutoffFor('2026-12-24')).toEqual({ start: '2026-12-11', end: '2026-12-25' })
+    expect(cutoffFor('2026-12-25')).toEqual({ start: '2026-12-11', end: '2026-12-25' })
+    expect(cutoffFor('2026-12-26')).toEqual({ start: '2026-12-26', end: '2027-01-10' })
+    expect(cutoffFor('2027-01-01')).toEqual({ start: '2026-12-26', end: '2027-01-10' })
+    expect(cutoffFor('2027-01-10')).toEqual({ start: '2026-12-26', end: '2027-01-10' })
+    expect(cutoffFor('2027-01-11')).toEqual({ start: '2027-01-11', end: '2027-01-25' })
+    // Walking backwards never skips or duplicates a day
+    const dec = cutoffFor('2026-12-24')
+    const prev = cutoffFor(addDays(dec.start, -1))
+    expect(prev).toEqual({ start: '2026-11-26', end: '2026-12-10' })
+    expect(addDays(prev.end, 1)).toBe(dec.start)
+  })
+
+  it('formats same-month, cross-month, and cross-year period labels', () => {
+    expect(periodLabel('2026-12-11', '2026-12-25')).toBe('Dec 11 – 25, 2026')
+    expect(periodLabel('2026-11-26', '2026-12-10')).toBe('Nov 26 – Dec 10, 2026')
+    expect(periodLabel('2026-12-26', '2027-01-10')).toBe('Dec 26, 2026 – Jan 10, 2027')
   })
 })

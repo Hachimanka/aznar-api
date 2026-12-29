@@ -17,6 +17,8 @@ import {
   settings,
   shifts,
   users,
+  vessels,
+  companies,
 } from '../db/schema.js'
 import { OFFICIAL_HOLIDAYS } from '../lib/holidays.js'
 import { addDays, cutoffFor, eachDay, isWeekend, manilaDate, manilaInstant, manilaMinutes, periodLabel } from '../lib/dates.js'
@@ -39,30 +41,30 @@ async function insertChunks<T>(rows: T[], insert: (chunk: T[]) => Promise<unknow
 }
 
 const people: [string, string, string, string, number, string][] = [
-  ['Leonard', 'Forrosuelo', 'IT Department', 'Software Engineer', 50000, '2021-03-01'],
-  ['Maria', 'Santos', 'IT Department', 'IT Manager', 95000, '2016-06-01'],
-  ['Jose', 'Reyes', 'Finance', 'Finance Manager', 88000, '2015-02-01'],
-  ['Ana', 'Cruz', 'HR Department', 'HR Manager', 82000, '2017-01-01'],
-  ['Mark', 'Bautista', 'Operations', 'Operations Supervisor', 45000, '2019-08-01'],
-  ['Kristine', 'Villanueva', 'Finance', 'Payroll Specialist', 38000, '2022-04-01'],
-  ['Paolo', 'Garcia', 'Sales & Marketing', 'Account Executive', 32000, '2020-10-01'],
-  ['Jasmine', 'Mendoza', 'Customer Service', 'CS Team Lead', 30000, '2022-01-01'],
-  ['Rafael', 'Ramos', 'Operations', 'Logistics Coordinator', 26000, '2023-05-01'],
-  ['Camille', 'Aquino', 'HR Department', 'Recruitment Specialist', 34000, '2020-07-01'],
-  ['Miguel', 'Torres', 'IT Department', 'Systems Administrator', 48000, '2018-11-01'],
-  ['Patricia', 'Flores', 'Sales & Marketing', 'Marketing Associate', 28000, '2026-06-01'],
-  ['Joshua', 'Navarro', 'Operations', 'Warehouse Staff', 18500, '2024-03-01'],
-  ['Bea', 'Castillo', 'Customer Service', 'CS Representative', 21000, '2023-09-01'],
-  ['Carlo', 'Domingo', 'Finance', 'Accountant', 42000, '2019-01-01'],
-  ['Nicole', 'Lim', 'Sales & Marketing', 'Sales Manager', 78000, '2016-03-01'],
-  ['Gabriel', 'Tan', 'IT Department', 'QA Engineer', 40000, '2021-09-01'],
-  ['Andrea', 'Del Rosario', 'Customer Service', 'CS Representative', 21000, '2024-02-01'],
-  ['Ramon', 'Fernandez', 'Operations', 'Driver', 19000, '2020-05-01'],
-  ['Sofia', 'Gonzales', 'HR Department', 'HR Associate', 27000, '2022-08-01'],
-  ['Luis', 'Pascual', 'Operations', 'Warehouse Staff', 18500, '2025-01-01'],
-  ['Hannah', 'Rivera', 'Finance', 'Billing Associate', 25000, '2023-02-01'],
-  ['Daniel', 'Ocampo', 'Sales & Marketing', 'Account Executive', 32000, '2021-04-01'],
-  ['Erika', 'Salazar', 'IT Department', 'UI/UX Designer', 45000, '2022-11-01'],
+  ['Leonard', 'Forrosuelo', 'IT', 'Software Engineer', 50000, '2021-03-01'],
+  ['Maria', 'Santos', 'IT', 'IT Manager', 95000, '2016-06-01'],
+  ['Jose', 'Reyes', 'Accounting', 'Accounting Manager', 88000, '2015-02-01'],
+  ['Ana', 'Cruz', 'HR', 'HR Manager', 82000, '2017-01-01'],
+  ['Mark', 'Bautista', 'Inventory', 'Inventory Supervisor', 45000, '2019-08-01'],
+  ['Kristine', 'Villanueva', 'Accounting', 'Payroll Specialist', 38000, '2022-04-01'],
+  ['Paolo', 'Garcia', 'Marketing', 'Account Executive', 32000, '2020-10-01'],
+  ['Jasmine', 'Mendoza', 'Teller', 'Teller Team Lead', 30000, '2022-01-01'],
+  ['Rafael', 'Ramos', 'Inventory', 'Logistics Coordinator', 26000, '2023-05-01'],
+  ['Camille', 'Aquino', 'HR', 'Recruitment Specialist', 34000, '2020-07-01'],
+  ['Miguel', 'Torres', 'IT', 'Systems Administrator', 48000, '2018-11-01'],
+  ['Patricia', 'Flores', 'Marketing', 'Marketing Associate', 28000, '2026-06-01'],
+  ['Joshua', 'Navarro', 'Inventory', 'Warehouse Staff', 18500, '2024-03-01'],
+  ['Bea', 'Castillo', 'Teller', 'Teller', 21000, '2023-09-01'],
+  ['Carlo', 'Domingo', 'Accounting', 'Accountant', 42000, '2019-01-01'],
+  ['Nicole', 'Lim', 'Marketing', 'Marketing Manager', 78000, '2016-03-01'],
+  ['Gabriel', 'Tan', 'IT', 'QA Engineer', 40000, '2021-09-01'],
+  ['Andrea', 'Del Rosario', 'Teller', 'Teller', 21000, '2024-02-01'],
+  ['Ramon', 'Fernandez', 'Inventory', 'Driver', 19000, '2020-05-01'],
+  ['Sofia', 'Gonzales', 'HR', 'HR Associate', 27000, '2022-08-01'],
+  ['Luis', 'Pascual', 'Inventory', 'Warehouse Staff', 18500, '2025-01-01'],
+  ['Hannah', 'Rivera', 'Accounting', 'Billing Associate', 25000, '2023-02-01'],
+  ['Daniel', 'Ocampo', 'Marketing', 'Account Executive', 32000, '2021-04-01'],
+  ['Erika', 'Salazar', 'IT', 'UI/UX Designer', 45000, '2022-11-01'],
 ]
 
 const company: CompanyInfo = {
@@ -106,8 +108,24 @@ export async function seedDatabase({ password, today = manilaDate() }: { passwor
   const workday = (d: string) => !isWeekend(d) && !holidays.has(d)
 
   await db().execute(
-    sql`TRUNCATE ${auditLog}, ${notifications}, ${announcements}, ${settings}, ${employeeRequests}, ${overtime}, ${leaves}, ${attendance}, ${adjustments}, payroll_lines, ${employeeRecords}, ${holidays_}, ${shifts}, ${payrollPeriods}, ${users}, ${employees} CASCADE`,
+    sql`TRUNCATE ${auditLog}, ${notifications}, ${announcements}, ${settings}, ${employeeRequests}, ${overtime}, ${leaves}, ${attendance}, ${adjustments}, payroll_lines, ${employeeRecords}, ${holidays_}, ${shifts}, ${payrollPeriods}, ${users}, ${employees}, ${vessels} CASCADE`,
   )
+  await db()
+    .insert(vessels)
+    .values([
+      { company: 'ASC', name: 'Alexander 1', type: 'roro', homePort: 'Cebu', status: 'active' },
+      { company: 'ASC', name: 'Manoling 1', type: 'roro', homePort: 'Cebu', status: 'active' },
+      { company: 'ASC', name: 'Manoling 3 (LCT)', type: 'cargo', homePort: 'Cebu', status: 'active' },
+      { company: 'ASC', name: 'Manoling 5', type: 'roro', homePort: 'Cebu', status: 'active' },
+      { company: 'ASC', name: 'Manoling 6', type: 'roro', homePort: 'Cebu', status: 'active' },
+      { company: 'ASC', name: 'Manoling 7', type: 'roro', homePort: 'Cebu', status: 'active' },
+      { company: 'EBASCO', name: 'Melrivic 1', type: 'roro', homePort: 'Cebu', status: 'active' },
+      { company: 'EBASCO', name: 'Melrivic 2', type: 'roro', homePort: 'Cebu', status: 'active' },
+      { company: 'EBASCO', name: 'Melrivic 7', type: 'roro', homePort: 'Cebu', status: 'active' },
+      { company: 'EBASCO', name: 'Water Taxi', type: 'passenger', homePort: 'Cebu', status: 'active' },
+      { company: 'TSTI', name: 'Manoling 2 (LCT)', type: 'cargo', homePort: 'Cebu', status: 'active' },
+    ])
+    .onConflictDoNothing()
   await db()
     .insert(settings)
     .values([
@@ -143,11 +161,11 @@ export async function seedDatabase({ password, today = manilaDate() }: { passwor
         phone: `+63 917 555 ${String(100 + i).padStart(4, '0')}`,
         address: pick(['Banilad, Cebu City', 'Mandaue City, Cebu', 'Lahug, Cebu City', 'Talisay City, Cebu', 'Mabolo, Cebu City']),
         manager:
-          department === 'IT Department'
+          department === 'IT'
             ? 'Maria Santos'
-            : department === 'Finance'
+            : department === 'Accounting'
               ? 'Jose Reyes'
-              : department === 'HR Department'
+              : department === 'HR'
                 ? 'Ana Cruz'
                 : 'Nicole Lim',
         taxStatus: pick(['S', 'ME', 'S1', 'ME1', 'ME2'] as const),
@@ -395,7 +413,7 @@ export async function seedDatabase({ password, today = manilaDate() }: { passwor
         { actor: hr.name, actorId: hr.id, action: 'Released payroll', target: label, createdAt: releasedAt },
       ])
   }
-  await ensureCurrentPeriod(today)
+  for (const company of companies) await ensureCurrentPeriod(company, today)
 
   /* Announcements & notifications */
   const ago = (days: number) => manilaInstant(addDays(today, -days), 9, 0)
@@ -406,7 +424,7 @@ export async function seedDatabase({ password, today = manilaDate() }: { passwor
         category: 'HR',
         title: 'Company Holiday Schedule',
         body: 'Please be informed that the company holiday schedule for the remainder of the year has been released.\n\nOffices will be closed on All Saints’ Day, Bonifacio Day, Christmas Eve, Christmas Day, Rizal Day and New Year’s Eve. Holiday pay is computed automatically by APAY.',
-        author: 'HR Department',
+        author: 'HR',
         status: 'published',
         pinned: true,
         publishedAt: ago(1),
@@ -415,7 +433,7 @@ export async function seedDatabase({ password, today = manilaDate() }: { passwor
         category: 'General',
         title: 'System Maintenance',
         body: 'The system will be undergoing maintenance this Saturday from 10:00 PM to 2:00 AM.\n\nAZONE and APAY may be briefly unavailable. Biometric punches will sync afterwards.',
-        author: 'IT Department',
+        author: 'IT',
         status: 'published',
         publishedAt: ago(4),
       },
@@ -423,7 +441,7 @@ export async function seedDatabase({ password, today = manilaDate() }: { passwor
         category: 'Policy',
         title: 'Updated Leave Policy',
         body: 'Effective next month, the company will be implementing updates to the leave policy.\n\n• Vacation leave must be filed at least 5 working days in advance.\n• Up to 5 unused vacation days can be carried over.\n• Sick leave longer than 2 days needs a medical certificate.',
-        author: 'HR Department',
+        author: 'HR',
         status: 'published',
         publishedAt: ago(7),
       },
@@ -438,7 +456,7 @@ export async function seedDatabase({ password, today = manilaDate() }: { passwor
       {
         category: 'General',
         title: '13th Month Pay Schedule',
-        body: 'The 13th month pay will be released together with the December 1–15 payroll.',
+        body: 'The 13th month pay will be released together with the December 11–25 payroll.',
         author: 'Payroll',
         status: 'draft',
         publishedAt: ago(0),

@@ -266,8 +266,18 @@ describe('APAY payroll cycle', () => {
     expect(computed.body.status).toBe('computed')
     expect(computed.body.headcount).toBeGreaterThan(20)
 
+    // HR can return a computed payroll back to draft (clears computed lines), then compute again
+    const backToDraft = await as(hr).post(`/apay/periods/${open.id}/status`, { status: 'draft' })
+    expect(backToDraft.status, JSON.stringify(backToDraft.body)).toBe(200)
+    expect(backToDraft.body).toMatchObject({ status: 'draft', headcount: 0, net: '0.00' })
+    expect((await as(hr).get(`/apay/periods/${open.id}/lines`)).body).toHaveLength(0)
+
+    const recomputed = await as(hr).post(`/apay/periods/${open.id}/compute`)
+    expect(recomputed.status, JSON.stringify(recomputed.body)).toBe(200)
+    expect(recomputed.body.status).toBe('computed')
+
     const lines = (await as(hr).get(`/apay/periods/${open.id}/lines`)).body
-    expect(sum(lines.map((l: { netPay: string }) => l.netPay))).toBe(computed.body.net)
+    expect(sum(lines.map((l: { netPay: string }) => l.netPay))).toBe(recomputed.body.net)
 
     // Steps still can't be skipped
     expect((await as(hr).post(`/apay/periods/${open.id}/status`, { status: 'approved' })).status).toBe(409)
